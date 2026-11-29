@@ -804,6 +804,7 @@ typedef struct zest_dx_device_backend_t {
 	SRWLOCK blit_lock;
 	SRWLOCK pipeline_cache_lock;	//Guards root_signatures and pipeline_states, and is never held while taking another Zest lock
 	SRWLOCK indirect_signature_lock;	//Guards creating indirect_signatures, and is never held while taking another Zest lock
+	SRWLOCK validation_errors_lock;	//Leaf lock guarding device->validation_errors across debug callback and DXGI message draining
 	HRESULT last_result;
 	zest_bool counted_as_live;
 	volatile LONG removal_reported;	//Set by the first removal report, cleared when the logical device is recreated
@@ -1371,6 +1372,7 @@ ZEST_PRIVATE zest_bool zest__dx_reinit_logical_device(zest_device device);
 ZEST_PRIVATE zest_bool zest__dx_query_device_capabilities(zest_device device);
 ZEST_PRIVATE void zest__dx_set_depth_format(zest_device device);
 ZEST_PRIVATE void zest__dx_wait_for_idle_device(zest_device device);
+ZEST_PRIVATE void zest__dx_queue_wait_idle(zest_context context, zest_context_queue queue);
 ZEST_PRIVATE void zest__dx_get_memory_budget(zest_device device, zest_memory_budget_t *budget);
 ZEST_PRIVATE void zest__dx_cleanup_device_backend(zest_device device);
 ZEST_PRIVATE void *zest__dx_new_queue_backend(zest_device device, zest_uint family_index);
@@ -1579,6 +1581,7 @@ ZEST_PRIVATE void zest__dx_set_name(ID3D12Object *object, const char *name);
 ZEST_PRIVATE void zest__dx_set_object_name(zest_device device, zest_uint object_type, zest_u64 object_handle, const char *name);
 ZEST_PRIVATE void zest__dx_set_image_name(zest_device device, zest_image image, const char *name);
 ZEST_PRIVATE void zest__dx_set_buffer_pool_name(zest_device device, zest_device_memory_pool pool, const char *name);
+ZEST_PRIVATE void *zest__dx_get_buffer_ptr(zest_buffer buffer);
 ZEST_PRIVATE void *zest__dx_get_final_signal_ptr(zest_submission_batch_t *batch, zest_uint semaphore_index);
 ZEST_PRIVATE void *zest__dx_get_final_wait_ptr(zest_submission_batch_t *batch, zest_uint semaphore_index);
 ZEST_PRIVATE void *zest__dx_get_swapchain_wait_semaphore(zest_swapchain swapchain, zest_uint index);
@@ -1657,18 +1660,22 @@ void zest__dx_record_validation_message(zest_device device, const char *severity
 		}
 	}
 	if (counted && ZEST__FLAGGED(device->init_flags, zest_device_init_flag_log_validation_errors_to_memory)) {
+		zest_dx_device_backend_t *backend = ZEST_DX_BACKEND(device, device);
+		if (backend) AcquireSRWLockExclusive(&backend->validation_errors_lock);
 		if (!zest_map_valid_key(device->validation_errors, key)) {
 			zest_text_t error_message = ZEST__ZERO_INIT(zest_text_t);
 			zest_SetText(device->allocator, &error_message, description);
 			zest_map_insert_key(device->allocator, device->validation_errors, key, error_message);
 		}
+		if (backend) ReleaseSRWLockExclusive(&backend->validation_errors_lock);
 	}
 }
 
 void __stdcall zest__dx_debug_callback(D3D12_MESSAGE_CATEGORY category, D3D12_MESSAGE_SEVERITY severity, D3D12_MESSAGE_ID id, LPCSTR description, void *context) {
 	(void)category;
 	//Severities run from corruption down to message, so this keeps info and message out of zest_GetValidationErrorCount
-	zest__dx_record_validation_message((zest_device)context, zest__dx_message_severity_name(severity), severity <= D3D12_MESSAGE_SEVERITY_WARNING, (zest_key)id, (int)id, description);
+	zest_key key = description ? zest_Hash(description, (zest_uint)strlen(description), ZEST_HASH_SEED) : (zest_key)id;
+	zest__dx_record_validation_message((zest_device)context, zest__dx_message_severity_name(severity), severity <= D3D12_MESSAGE_SEVERITY_WARNING, key, (int)id, description);
 }
 
 //Runs after every Present, so it returns at once when nothing is stored
@@ -1684,8 +1691,7 @@ void zest__dx_drain_dxgi_messages(zest_device device) {
 		DXGI_INFO_QUEUE_MESSAGE *message = (DXGI_INFO_QUEUE_MESSAGE *)zloc_LinearAllocation(allocator, message_size);
 		//Severities run from corruption down to message, so this drops info and message entries
 		if (message && SUCCEEDED(ZEST_DX_CALL(info_queue, GetMessage, zest__dx_debug_dxgi, message_index, message, &message_size)) && message->Severity <= DXGI_INFO_QUEUE_MESSAGE_SEVERITY_WARNING) {
-			//DXGI message IDs reuse the numbers of D3D12 ones, so they're counted in a key range of their own
-			zest_key key = ((zest_key)1 << 32) | (zest_uint)message->ID;
+			zest_key key = message->pDescription ? zest_Hash(message->pDescription, (zest_uint)strlen(message->pDescription), ZEST_HASH_SEED) : (((zest_key)1 << 32) | (zest_uint)message->ID);
 			zest__dx_record_validation_message(device, zest__dx_dxgi_severity_name(message->Severity), ZEST_TRUE, key, (int)message->ID, message->pDescription);
 		}
 		zloc_ResetLinearAllocator(allocator);
@@ -3071,6 +3077,7 @@ void zest__dx_initialise_platform_callbacks(zest_platform_t *platform) {
 	platform->initialise_context_queue_backend = zest__dx_initialise_context_queue_backend;
 	platform->cleanup_context_queue_backend = zest__dx_cleanup_context_queue_backend;
 	platform->reset_queue_command_pool = zest__dx_reset_queue_command_pool;
+	platform->queue_wait_idle = zest__dx_queue_wait_idle;
 	platform->flush_used_buffers = zest__dx_flush_used_buffers;
 	platform->create_execution_timeline_backend = zest__dx_create_execution_timeline_backend;
 	platform->cleanup_execution_timeline_backend = zest__dx_cleanup_execution_timeline_backend;
@@ -3211,6 +3218,7 @@ void zest__dx_initialise_platform_callbacks(zest_platform_t *platform) {
 	platform->set_buffer_pool_name = zest__dx_set_buffer_pool_name;
 	platform->begin_debug_marker = zest__dx_begin_debug_marker;
 	platform->end_debug_marker = zest__dx_end_debug_marker;
+	platform->get_buffer_ptr = zest__dx_get_buffer_ptr;
 	platform->get_final_signal_ptr = zest__dx_get_final_signal_ptr;
 	platform->get_final_wait_ptr = zest__dx_get_final_wait_ptr;
 	platform->get_swapchain_wait_semaphore = zest__dx_get_swapchain_wait_semaphore;
@@ -3931,6 +3939,8 @@ zest_semaphore_status zest__dx_wait_for_timeline_value(zest_execution_timeline t
 	zest_microsecs wait_start = zest_Microsecs();
 	zest_microsecs remaining = timeout;
 	for (;;) {
+		//Clear any stale signal left by an earlier timed-out wait on this thread
+		ResetEvent(zest__dx_wait_event);
 		HRESULT result = ZEST_DX_CALL(backend->fence, SetEventOnCompletion, target_value, zest__dx_wait_event);
 		if (FAILED(result)) {
 			zest__dx_log_hresult(timeline->device, result, __FILE__, __LINE__);
@@ -4188,6 +4198,10 @@ zest_bool zest__dx_imm_blit_image(zest_queue queue, zest_image src_image, zest_i
 	//Checked before anything is recorded, as record_blit doesn't know what kind of list it's recording into
 	if (queue_type != zest_queue_graphics) {
 		ZEST_ASSERT_OR_VALIDATE(ZEST_FALSE, device, "zest_imm_BlitImage draws with a shader on the D3D12 backend, so it needs a graphics queue.", ZEST_FALSE);
+		return ZEST_FALSE;
+	}
+	if (src_image == dst_image) {
+		ZEST_ASSERT_OR_VALIDATE(ZEST_FALSE, device, "zest_imm_BlitImage can't blit an image into itself, as mip 0 can't be sampled and rendered to at the same time.", ZEST_FALSE);
 		return ZEST_FALSE;
 	}
 	if (!zest__dx_blit_images_are_valid(device, src_image, dst_image) || !zest__dx_blit_pipeline(device, zest__dx_to_dxgi_format(dst_image->info.format))) {
@@ -5007,6 +5021,10 @@ void zest__dx_update_bindless_storage_buffer_descriptor(zest_device device, zest
 	//Raw views count 4 byte words and structured views whole structs
 	zest_uint element_size = stride ? stride : 4;
 	zest_uint element_count = (zest_uint)(buffer->size / element_size);
+	if (!element_count) {
+		zest__log_validation_error(device, "A storage buffer descriptor's buffer is smaller than one element on the D3D12 backend.");
+		return;
+	}
 	UINT64 first_element = buffer->memory_offset / element_size;
 	DXGI_FORMAT format = stride ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_TYPELESS;
 
@@ -5072,6 +5090,21 @@ void zest__dx_wait_for_idle_device(zest_device device) {
 			zest_WaitForSignal(&queue->timeline, ZEST__DX_WAIT_FOREVER);
 		}
 	}
+}
+
+void zest__dx_queue_wait_idle(zest_context context, zest_context_queue queue) {
+	if (!queue || !queue->queue) return;
+	zest_dx_queue_backend_t *queue_backend = ZEST_DX_BACKEND(queue, queue->queue);
+	zest_dx_execution_timeline_backend_t *timeline_backend = ZEST_DX_BACKEND(execution_timeline, &queue->queue->timeline);
+	if (!queue_backend || !timeline_backend) return;
+	queue->queue->timeline.current_value++;
+	HRESULT result = ZEST_DX_CALL(queue_backend->queue, Signal, timeline_backend->fence, queue->queue->timeline.current_value);
+	if (FAILED(result)) {
+		queue->queue->timeline.current_value--;
+		zest__dx_log_hresult(context->device, result, __FILE__, __LINE__);
+		return;
+	}
+	zest_WaitForSignal(&queue->queue->timeline, ZEST__DX_WAIT_FOREVER);
 }
 
 void zest__dx_get_memory_budget(zest_device device, zest_memory_budget_t *budget) {
@@ -8397,7 +8430,7 @@ zest_bool zest__dx_reflect_shader(const void *container, zest_size size, zest_dx
 		}
 		zest_size record_size = zest__dx_read_u32(psv + psv_cursor);
 		psv_cursor += 4;
-		if (record_size < 16 || record_size * resource_count > psv_size - psv_cursor) {
+		if (record_size < 16 || record_size > (psv_size - psv_cursor) / resource_count) {
 			*out_error = "The shader's PSV0 part is truncated or corrupt.";
 			return ZEST_FALSE;
 		}
@@ -8614,6 +8647,10 @@ void zest__dx_set_buffer_pool_name(zest_device device, zest_device_memory_pool p
 // -- End Debug_naming
 
 // -- Debug_functions
+void *zest__dx_get_buffer_ptr(zest_buffer buffer) {
+	return (void *)zest__dx_buffer_resource(buffer);
+}
+
 void *zest__dx_get_resource_ptr(zest_resource_node resource) {
 	if (ZEST__FLAGGED(resource->type, zest_resource_type_is_image)) {
 		zest_image image = zest__dx_node_image(resource);

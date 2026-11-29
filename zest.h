@@ -18758,6 +18758,11 @@ zest_uint *zest_AcquireImageMipIndexes(zest_device device, zest_image image, zes
 
 zest_uint zest_AcquireStorageBufferIndex(zest_device device, zest_buffer buffer) {
 	ZEST_ASSERT(buffer);	//Not a valid buffer handle
+	//D3D12 removes the device for a raw buffer view with NumElements == 0 (size < 4), so all backends reject it
+	if (buffer->size < 4) {
+		zest__log_validation_error(device, "zest_AcquireStorageBufferIndex was given a buffer smaller than 4 bytes, so a raw buffer view would hold no 32-bit element. Create the buffer with at least 4 bytes.");
+		return ZEST_INVALID;
+	}
     zest_uint index = zest__acquire_bindless_storage_buffer_index(device, buffer, 0, device->bindless_set_layout, device->bindless_set, zest_storage_buffer_binding);
 	return index;
 }

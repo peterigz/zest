@@ -841,6 +841,7 @@ ZEST_PRIVATE zest_bool zest__mtl_formats_copy_compatible(zest_format source, zes
 ZEST_PRIVATE zest_bool zest__mtl_is_unsigned_integer_format(zest_format format);
 ZEST_PRIVATE zest_bool zest__mtl_is_signed_integer_format(zest_format format);
 ZEST_PRIVATE zest_bool zest__mtl_image_can_be_target(zest_image image);
+ZEST_PRIVATE zest_bool zest__mtl_clear_image_is_valid(zest_device device, zest_image image);
 ZEST_PRIVATE zest_bool zest__mtl_record_clear(zest_device device, id<MTLCommandBuffer> command_buffer, id<MTLFence> fence, MTLRenderPassDescriptor *descriptor, zest_image image, zest_clear_value_t clear_value, zest_uint mip_count, zest_uint layer_count, NSString *label);
 ZEST_PRIVATE zest_bool zest__mtl_create_blit_objects(zest_device device);
 ZEST_PRIVATE id<MTLRenderPipelineState> zest__mtl_blit_pipeline(zest_device device, MTLPixelFormat pixel_format);
@@ -917,8 +918,14 @@ ZEST_PRIVATE const char *zest__mtl_nslog_message(const char *line, size_t length
 //Passes one line of standard error on and keeps it if it belongs to a debug layer record
 ZEST_PRIVATE void zest__mtl_read_validation_line(const char *line, size_t length, zest_bool complete) {
 	zest_mtl_validation_reader_t *reader = &zest__mtl_validation_reader;
-	if (complete && strcmp(line, ZEST__MTL_VALIDATION_SYNC_LINE) == 0) {
+	const size_t sync_length = sizeof(ZEST__MTL_VALIDATION_SYNC_LINE) - 1;
+	//Match at the end of the line too, so an unterminated stderr write right before sync can't break the sentinel
+	if (complete && length >= sync_length && memcmp(line + length - sync_length, ZEST__MTL_VALIDATION_SYNC_LINE, sync_length) == 0) {
 		pthread_mutex_lock(&zest__mtl_validation_lock);
+		size_t prefix_length = length - sync_length;
+		if (prefix_length && !reader->hiding_probe) {
+			(void)write(reader->real_stderr, line, prefix_length);
+		}
 		reader->record_open = ZEST_FALSE;
 		reader->sync_seen++;
 		pthread_cond_broadcast(&zest__mtl_validation_caught_up);
@@ -973,11 +980,16 @@ ZEST_PRIVATE void *zest__mtl_validation_reader_thread(void *unused) {
 				line_length = 0;
 				continue;
 			}
-			//A line longer than the buffer is passed on in pieces
+			//A line longer than the buffer is passed on in pieces, keeping room so a trailing sync sentinel isn't split
 			if (line_length == sizeof(line) - 1) {
-				line[line_length] = 0;
-				zest__mtl_read_validation_line(line, line_length, ZEST_FALSE);
-				line_length = 0;
+				const size_t sync_length = sizeof(ZEST__MTL_VALIDATION_SYNC_LINE) - 1;
+				size_t flush_length = line_length - sync_length;
+				char saved = line[flush_length];
+				line[flush_length] = 0;
+				zest__mtl_read_validation_line(line, flush_length, ZEST_FALSE);
+				line[flush_length] = saved;
+				memmove(line, line + flush_length, sync_length);
+				line_length = sync_length;
 			}
 			line[line_length++] = character;
 		}
@@ -1041,8 +1053,11 @@ zest_bool zest__mtl_start_validation_reader(void) {
 //Returns once the reader has taken in everything written to standard error before the call
 void zest__mtl_sync_validation_reader(void) {
 	zest_mtl_validation_reader_t *reader = &zest__mtl_validation_reader;
-	if (!reader->started || reader->lost_stderr) return;
 	pthread_mutex_lock(&zest__mtl_validation_lock);
+	if (!reader->started || reader->lost_stderr) {
+		pthread_mutex_unlock(&zest__mtl_validation_lock);
+		return;
+	}
 	zest_u64 wanted = ++reader->sync_requested;
 	pthread_mutex_unlock(&zest__mtl_validation_lock);
 	fflush(stderr);
@@ -1085,7 +1100,10 @@ void zest__mtl_collect_validation_messages(zest_device device) {
 	if (!device->backend) return;
 	//Batches that have finished since the last frame hold their shader validation logs and any failure
 	zest__mtl_reap_device_command_buffers(device);
-	if (!reader->started) return;
+	pthread_mutex_lock(&zest__mtl_validation_lock);
+	zest_bool reader_started = reader->started;
+	pthread_mutex_unlock(&zest__mtl_validation_lock);
+	if (!reader_started) return;
 	zest__mtl_sync_validation_reader();
 	pthread_mutex_lock(&zest__mtl_validation_lock);
 	for (zest_uint record_index = 0; record_index != reader->pending_count; ++record_index) {
@@ -1840,7 +1858,10 @@ void zest__mtl_confirm_validation(zest_device device) {
 	zest_mtl_validation_reader_t *reader = &zest__mtl_validation_reader;
 	const char *log_path = device->log_path.str;
 	if (ZEST__NOT_FLAGGED(device->setup_info.flags, zest_device_init_flag_enable_validation_layers)) {
-		if (reader->saw_api_enabled) {
+		pthread_mutex_lock(&zest__mtl_validation_lock);
+		zest_bool saw_api_enabled = reader->saw_api_enabled;
+		pthread_mutex_unlock(&zest__mtl_validation_lock);
+		if (saw_api_enabled) {
 			ZEST_APPEND_LOG(log_path, "Metal validation was turned on earlier in this process, so it stays on for this device.");
 		}
 		return;
@@ -1848,7 +1869,10 @@ void zest__mtl_confirm_validation(zest_device device) {
 	const char *error_mode = getenv("MTL_DEBUG_LAYER_ERROR_MODE");
 	zest_bool logged_errors = error_mode && strcmp(error_mode, "nslog") == 0;
 	zest_bool confirmed = ZEST_FALSE;
-	if (zest__mtl_forced_validation_unavailable || !reader->started) {
+	pthread_mutex_lock(&zest__mtl_validation_lock);
+	zest_bool reader_started = reader->started;
+	pthread_mutex_unlock(&zest__mtl_validation_lock);
+	if (zest__mtl_forced_validation_unavailable || !reader_started) {
 		confirmed = ZEST_FALSE;
 	} else if (!logged_errors) {
 		//The probe would abort the process in this mode, so the layer is taken on trust and its errors aren't counted
@@ -2276,7 +2300,6 @@ zest_bool zest__mtl_dummy_submit_for_present_only(zest_context context) {
 	zest_uint slot = context->graphics_queue_index;
 	zest_uint frame_in_flight = context->current_fif;
 	zest_context_queue graphics_queue = context->queues[slot];
-	zest_mtl_context_queue_backend_t *queue_backend = ZEST_MTL_BACKEND(context_queue, graphics_queue);
 	//This queue only ever runs these submits, so nothing else reads back the ones that have finished
 	backend->recording_thread = pthread_self();
 	zest__mtl_reap_command_buffers(context, graphics_queue, ZEST_FALSE);
@@ -2672,7 +2695,12 @@ zest_semaphore_status zest__mtl_wait_for_timeline_value(zest_execution_timeline 
 	zest_bool signalled = [backend->event signaledValue] >= target_value;
 	zest_microsecs wait_start = zest_Microsecs();
 	while (!signalled) {
-		if (timeout == 0) return zest_semaphore_status_timeout;
+		if (timeout == 0) {
+			//Reap once so a failed batch whose GPU event never fires still advances its signal on non-blocking polls
+			zest__mtl_reap_device_command_buffers(timeline->device);
+			if ([backend->event signaledValue] >= target_value) return zest_semaphore_status_success;
+			return zest_semaphore_status_timeout;
+		}
 		zest_u64 milliseconds = ZEST__MTL_WAIT_SLICE;
 		if (timeout != ZEST__MTL_WAIT_FOREVER) {
 			zest_microsecs elapsed = zest_Microsecs() - wait_start;
@@ -2972,6 +3000,7 @@ void zest__mtl_imm_update_buffer(zest_queue queue, zest_buffer buffer, void *dat
 zest_bool zest__mtl_imm_clear_color_image(zest_queue queue, zest_image image, zest_clear_value_t clear_value) {
 	ZEST_ASSERT_HANDLE(image);	//Not a valid image handle
 	zest_mtl_queue_backend_t *backend = ZEST_MTL_BACKEND(queue, queue);
+	ZEST_ASSERT_OR_VALIDATE(queue->manager->type & (zest_queue_graphics | zest_queue_compute), queue->device, "Images can't be cleared on a transfer queue on the Metal backend. Clear them on a graphics or compute queue.", ZEST_FALSE);
 	ZEST_ASSERT_OR_VALIDATE(!zest__is_depth_stencil_format(image->info.format), queue->device, "zest_imm_ClearColorImage was given a depth image. Use zest_imm_ClearDepthStencilImage for it.", ZEST_FALSE);
 	zest__mtl_end_queue_encoder(queue);
 	MTLRenderPassDescriptor *descriptor = [[MTLRenderPassDescriptor alloc] init];
@@ -3002,6 +3031,8 @@ zest_bool zest__mtl_imm_blit_image(zest_queue queue, zest_image src_image, zest_
 	zest_device device = queue->device;
 	zest_mtl_queue_backend_t *backend = ZEST_MTL_BACKEND(queue, queue);
 	ZEST_ASSERT_OR_VALIDATE(queue->manager->type & zest_queue_graphics, device, "zest_imm_BlitImage needs a graphics queue, as it does on the other backends.", ZEST_FALSE);
+	ZEST_ASSERT_OR_VALIDATE(src_image != dst_image, device, "zest_imm_BlitImage can't blit an image into itself, as mip 0 can't be sampled and rendered to at the same time.", ZEST_FALSE);
+	if (src_image == dst_image) return ZEST_FALSE;
 	if (!zest__mtl_blit_formats_are_valid(device, src_image, dst_image)) return ZEST_FALSE;
 	id<MTLRenderPipelineState> pipeline = zest__mtl_blit_pipeline(device, zest__mtl_pixel_format(dst_image->info.format));
 	if (!pipeline) return ZEST_FALSE;
@@ -4053,6 +4084,12 @@ zest_bool zest__mtl_create_image(zest_device device, zest_context context, zest_
 	zest_mtl_device_backend_t *device_backend = ZEST_MTL_BACKEND(device, device);
 	zest_mtl_image_backend_t *backend = ZEST_MTL_BACKEND(image, image);
 	MTLSizeAndAlign requirement = [device_backend->device heapTextureSizeAndAlignWithDescriptor:descriptor];
+	if (!requirement.size || !requirement.align) {
+		[descriptor release];
+		ZEST_REPORT(device, zest_report_invalid_resource, "Metal couldn't size the image (format %i, %ux%ux%u, %u layers, %u mips, %u samples).",
+			(int)image->info.format, image->info.extent.width, image->info.extent.height, image->info.extent.depth, layer_count, image->info.mip_levels, (zest_uint)num_samples);
+		return ZEST_FALSE;
+	}
 
 	//A non zero usage is what routes the request to an image pool
 	zest_buffer_info_t buffer_info = ZEST__ZERO_INIT(zest_buffer_info_t);
@@ -4139,6 +4176,11 @@ zest_bool zest__mtl_create_transient_image_unbound(zest_device device, zest_cont
 	}
 	MTLSizeAndAlign requirement = [ZEST_MTL_BACKEND(device, device)->device heapTextureSizeAndAlignWithDescriptor:descriptor];
 	[descriptor release];
+	if (!requirement.size || !requirement.align) {
+		ZEST_REPORT(device, zest_report_invalid_resource, "Metal couldn't size the transient image (format %i, %ux%ux%u, %u layers, %u mips, %u samples).",
+			(int)image->info.format, image->info.extent.width, image->info.extent.height, image->info.extent.depth, layer_count, image->info.mip_levels, (zest_uint)num_samples);
+		return ZEST_FALSE;
+	}
 	ZEST_MTL_BACKEND(image, image)->sample_count = (zest_uint)num_samples;
 	//Rounded up to the alignment so packed offsets stay aligned
 	info->size = (requirement.size + requirement.align - 1) & ~((zest_size)requirement.align - 1);
@@ -4183,8 +4225,7 @@ zest_bool zest__mtl_image_can_be_target(zest_image image) {
 	return ([ZEST_MTL_BACKEND(image, image)->texture usage] & MTLTextureUsageRenderTarget) && !zest__is_compressed_format(image->info.format);
 }
 
-//Metal clears a texture as a pass loads it, so this is one pass that draws nothing for each layer of each of the first mip_count mips
-zest_bool zest__mtl_record_clear(zest_device device, id<MTLCommandBuffer> command_buffer, id<MTLFence> fence, MTLRenderPassDescriptor *descriptor, zest_image image, zest_clear_value_t clear_value, zest_uint mip_count, zest_uint layer_count, NSString *label) {
+zest_bool zest__mtl_clear_image_is_valid(zest_device device, zest_image image) {
 	zest_format format = image->info.format;
 	zest_bool is_depth_stencil = zest__is_depth_stencil_format(format);
 	zest_bool can_be_target = zest__mtl_image_can_be_target(image);
@@ -4194,6 +4235,14 @@ zest_bool zest__mtl_record_clear(zest_device device, id<MTLCommandBuffer> comman
 	if (image->info.extent.depth > 1) {
 		return zest__mtl_report_unavailable(device, "The Metal backend can't clear a 3D image outside a render pass, as a pass targets one depth plane at a time. Clear it from a compute shader instead.");
 	}
+	return ZEST_TRUE;
+}
+
+//Metal clears a texture as a pass loads it, so this is one pass that draws nothing for each layer of each of the first mip_count mips
+zest_bool zest__mtl_record_clear(zest_device device, id<MTLCommandBuffer> command_buffer, id<MTLFence> fence, MTLRenderPassDescriptor *descriptor, zest_image image, zest_clear_value_t clear_value, zest_uint mip_count, zest_uint layer_count, NSString *label) {
+	if (!zest__mtl_clear_image_is_valid(device, image)) return ZEST_FALSE;
+	zest_format format = image->info.format;
+	zest_bool is_depth_stencil = zest__is_depth_stencil_format(format);
 	id<MTLTexture> texture = ZEST_MTL_BACKEND(image, image)->texture;
 	MTLRenderPassAttachmentDescriptor *attachments[2] = { nil, nil };
 	zest_uint attachment_count = 0;
@@ -5341,7 +5390,7 @@ void zest__mtl_clip(const zest_command_list command_list, float x, float y, floa
 	if (!backend->render_encoder) return;
 	MTLViewport native_viewport = { x, y, width, height, min_depth, max_depth };
 	[backend->render_encoder setViewport:native_viewport];
-	[backend->render_encoder setScissorRect:zest__mtl_clamped_scissor((int)x, (int)y, (zest_uint)width, (zest_uint)height, backend->target_width, backend->target_height)];
+	[backend->render_encoder setScissorRect:zest__mtl_clamped_scissor((int)x, (int)y, (zest_uint)ZEST__MAX(width, 0.f), (zest_uint)ZEST__MAX(height, 0.f), backend->target_width, backend->target_height)];
 }
 
 void zest__mtl_set_screensized_viewport(const zest_command_list command_list, float min_depth, float max_depth) {
@@ -5594,6 +5643,8 @@ zest_bool zest__mtl_image_clear(const zest_command_list command_list, zest_image
 	zest_mtl_command_list_backend_t *backend = ZEST_MTL_BACKEND(command_list, command_list);
 	ZEST_ASSERT_OR_VALIDATE(!backend->render_encoder, context->device, "zest_cmd_ImageClear can't be called inside a render pass on the Metal backend. Clear the image with the pass's clear load op, or in a transfer pass.", ZEST_FALSE);
 	if (backend->render_encoder) return ZEST_FALSE;
+	//Validate before closing active encoders or allocating profiler counter samples
+	if (!zest__mtl_clear_image_is_valid(context->device, image)) return ZEST_FALSE;
 	zest__mtl_end_pass_blit_encoder(command_list);
 	zest__mtl_end_pass_compute_encoder(command_list);
 	zest_clear_value_t zero_value = ZEST__ZERO_INIT(zest_clear_value_t);

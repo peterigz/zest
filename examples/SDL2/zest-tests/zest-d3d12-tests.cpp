@@ -4720,9 +4720,14 @@ int test_d3d12_blit_image(void) {
 		failed |= queue == NULL || zest_imm_BlitImage(queue, source, destination, 0, 0, 16, 16, 0, 0, 8, 8, zest_filter_nearest) != ZEST_FALSE;
 		failed |= !zest_imm_EndCommandBuffer(queue);
 		failed |= zest_GetValidationErrorCount(device) != errors_before + 2;
+
+		queue = zest_imm_BeginCommandBuffer(device, zest_queue_graphics);
+		failed |= queue == NULL || zest_imm_BlitImage(queue, destination, destination, 0, 0, 8, 8, 0, 0, 8, 8, zest_filter_nearest) != ZEST_FALSE;
+		failed |= !zest_imm_EndCommandBuffer(queue);
+		failed |= zest_GetValidationErrorCount(device) != errors_before + 3;
 		zest_ResetValidationErrors(device);
 
-		//Neither rejected blit recorded anything
+		//None of the rejected blits recorded anything
 		zest_uint pixels[8 * 8];
 		memset(pixels, 0, sizeof(pixels));
 		failed |= !zest_CopyImageToBitmap(device, destination, pixels);

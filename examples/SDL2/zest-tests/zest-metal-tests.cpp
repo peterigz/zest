@@ -2352,6 +2352,13 @@ int test_metal_clear_colour_image(void) {
 		failed |= run_metal_colour_clear(device, zest_GetImage(volume_handle), metal_colour_clear_value(0.2f, 0.4f, 0.6f)) != ZEST_FALSE;
 		failed |= zest_GetValidationErrorCount(device) != 1 || !metal_validation_error_mentions(device, "3D image");
 		zest_ResetValidationErrors(device);
+
+		//Clearing on a transfer queue is rejected on every backend
+		zest_queue transfer_queue = zest_imm_BeginCommandBuffer(device, zest_queue_transfer);
+		failed |= transfer_queue == NULL || zest_imm_ClearColorImage(transfer_queue, attachment, metal_colour_clear_value(0.2f, 0.4f, 0.6f)) != ZEST_FALSE;
+		if (transfer_queue) failed |= !zest_imm_EndCommandBuffer(transfer_queue);
+		failed |= zest_GetValidationErrorCount(device) != 1 || !metal_validation_error_mentions(device, "transfer queue");
+		zest_ResetValidationErrors(device);
 	}
 	if (attachment_handle.value) zest_FreeImageNow(attachment_handle);
 	if (storage_handle.value) zest_FreeImageNow(storage_handle);
@@ -2757,6 +2764,9 @@ int test_metal_blit_image(void) {
 		zest_ResetValidationErrors(device);
 		failed |= run_metal_blit(device, zest_queue_compute, source, destination, whole, whole, zest_filter_nearest) != ZEST_FALSE;
 		failed |= zest_GetValidationErrorCount(device) != 1 || !metal_validation_error_mentions(device, "graphics queue");
+		zest_ResetValidationErrors(device);
+		failed |= run_metal_blit(device, zest_queue_graphics, destination, destination, whole, whole, zest_filter_nearest) != ZEST_FALSE;
+		failed |= zest_GetValidationErrorCount(device) != 1 || !metal_validation_error_mentions(device, "itself");
 		zest_ResetValidationErrors(device);
 		failed |= !metal_image_holds(device, destination, source_pixels, 0);
 		failed |= !metal_image_holds(device, texture, black_pixels, 0);
@@ -3570,6 +3580,11 @@ int test_metal_validation_reports(void) {
 	//The same mistake again is the same message, which is counted once
 	[[backend->device newBufferWithLength:0 options:MTLResourceStorageModeShared] release];
 	failed |= zest_GetValidationErrorCount(device) != 1;
+	//An unterminated write to stderr right before syncing must not break the sync sentinel
+	(void)write(STDERR_FILENO, "partial ", 8);
+	failed |= zest_GetValidationErrorCount(device) != 1;
+	failed |= zest__mtl_validation_reader.lost_stderr;
+	(void)write(STDERR_FILENO, "line\n", 5);
 
 	if (backend->shader_validation) {
 		id<MTLComputePipelineState> pipeline = metal_new_compute_pipeline(device, metal_out_of_bounds_kernel, "read_past_end");
