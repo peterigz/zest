@@ -242,6 +242,7 @@ static const zest_uint zest__mtl_db_overlay_fragment_spv[511] = {
 #define ZEST__MTL_FILL_BLOCK_SIZE 65536				//Bytes of the staging block a fill copies from when its value's bytes differ
 #define ZEST__MTL_MAX_BLIT_PIPELINES 16				//Destination formats a device can blit to
 #define ZEST__MTL_PROFILE_SAMPLE_COUNT 4096			//Samples in each frame in flight's sample buffer, the most one buffer takes (32 KB)
+#define ZEST__MTL_REAP_BATCH_COUNT 64				//Committed batches moved out of committed_lock per reap pass
 
 //What the rest of the backend switches on, read once from the device
 typedef struct zest_mtl_feature_support_t {
@@ -297,6 +298,7 @@ typedef struct zest_mtl_device_backend_t {
 	id<MTLResource> *texture_views;				//Every texture view that isn't its image's own texture, listed only when declares_texture_views is set
 	zest_u64 texture_view_version;				//Raised by every change to the list, and 0 until a view is first listed
 	pthread_mutex_t texture_view_lock;			//Views are made and freed from any thread
+	pthread_mutex_t validation_errors_lock;		//Leaf lock guarding device->validation_errors across stderr, reap and immediate paths
 	zest_mtl_feature_support_t support;
 	zest_bool api_validation;					//The debug layer answered the probe when this device was created
 	zest_bool shader_validation;
@@ -360,6 +362,11 @@ typedef struct zest_mtl_committed_batch_t {
 	id<MTLSharedEvent> signal_event;				//The frame or wave event the batch signals before its ordering event, retained, nil for none
 	zest_u64 signal_value;
 } zest_mtl_committed_batch_t;
+
+typedef struct zest_mtl_reap_entry_t {
+	zest_mtl_committed_batch_t batch;
+	zest_bool finished;
+} zest_mtl_reap_entry_t;
 
 typedef struct zest_mtl_context_queue_backend_t {
 	id<MTLCommandBuffer> command_buffer;			//The batch being recorded, nil between batches
@@ -505,6 +512,8 @@ typedef struct zest_mtl_pipeline_backend_t {
 	zest_bool depth_bias_enable;
 	float depth_bias[3];						//Constant factor, clamp and slope, from the template
 	zest_uint view_count;						//1, or the views a multiview pipeline draws as instances
+	zest_uint first_view;						//Lowest bit index of view_mask, 0 when not multiview
+	zest_bool multiview;						//True whenever view_mask != 0, matching shader compilation
 } zest_mtl_pipeline_backend_t;
 
 typedef struct zest_mtl_compute_backend_t {
@@ -571,6 +580,7 @@ typedef struct zest_mtl_pipeline_key_t {
 	zest_bool rasterization_enabled;
 	zest_color_blend_attachment_t blend;
 	zest_uint view_count;
+	zest_bool multiview;
 	MTLPrimitiveTopologyClass input_topology;	//Unspecified unless the pipeline draws views into layers
 } zest_mtl_pipeline_key_t;
 
@@ -796,9 +806,14 @@ ZEST_PRIVATE void zest__mtl_report_device_lost(zest_context context);
 ZEST_PRIVATE void zest__mtl_take_device_lost(zest_context context);
 ZEST_PRIVATE void zest__mtl_push_committed_batch(zest_context context, zest_context_queue queue, zest_uint frame_in_flight, id<MTLCommandBuffer> command_buffer, id<MTLSharedEvent> event, zest_u64 value, id<MTLSharedEvent> signal_event, zest_u64 signal_value);
 ZEST_PRIVATE id<MTLTexture> zest__mtl_frame_drawable_texture(zest_context context);
-ZEST_PRIVATE void zest__mtl_reap_queue_batches(zest_mtl_context_queue_backend_t *backend, zest_bool release_all);
+ZEST_PRIVATE zest_bool zest__mtl_take_queue_batches(zest_mtl_context_queue_backend_t *backend, zest_bool release_all, zest_mtl_reap_entry_t *out_entries, zest_uint *entry_count, zest_uint capacity);
+ZEST_PRIVATE void zest__mtl_complete_reaped_batches(zest_device device, const zest_mtl_reap_entry_t *entries, zest_uint entry_count);
 ZEST_PRIVATE void zest__mtl_reap_command_buffers(zest_context context, zest_context_queue queue, zest_bool release_all);
 ZEST_PRIVATE void zest__mtl_reap_device_command_buffers(zest_device device);
+ZEST_PRIVATE zest_image zest__mtl_node_image(zest_resource_node node);
+ZEST_PRIVATE zest_bool zest__mtl_format_has_packed_channels(zest_format format);
+ZEST_PRIVATE zest_bool zest__mtl_copy_format_data(zest_format format, zest_image_aspect_flags aspect, zest_size *out_block_width, zest_size *out_block_height, zest_size *out_block_bytes);
+ZEST_PRIVATE zest_u64 zest__mtl_valid_timestamp(zest_u64 timestamp);
 ZEST_PRIVATE void zest__mtl_add_to_residency_set(zest_device device, id<MTLAllocation> allocation);
 ZEST_PRIVATE void zest__mtl_remove_from_residency_set(zest_device device, id<MTLAllocation> allocation);
 ZEST_PRIVATE MTLResourceOptions zest__mtl_buffer_options(zest_memory_property_flags property_flags);
@@ -1052,12 +1067,15 @@ void zest__mtl_record_validation_message(zest_device device, const char *descrip
 		ZEST_ALERT("Metal Validation: %s", description);
 	}
 	if (ZEST__FLAGGED(device->init_flags, zest_device_init_flag_log_validation_errors_to_memory)) {
+		zest_mtl_device_backend_t *backend = ZEST_MTL_BACKEND(device, device);
+		if (backend) pthread_mutex_lock(&backend->validation_errors_lock);
 		zest_key key = zest_Hash(description, (zest_uint)strlen(description), ZEST_HASH_SEED);
 		if (!zest_map_valid_key(device->validation_errors, key)) {
 			zest_text_t error_message = ZEST__ZERO_INIT(zest_text_t);
 			zest_SetText(device->allocator, &error_message, description);
 			zest_map_insert_key(device->allocator, device->validation_errors, key, error_message);
 		}
+		if (backend) pthread_mutex_unlock(&backend->validation_errors_lock);
 	}
 }
 
@@ -1333,15 +1351,75 @@ MTLScissorRect zest__mtl_clamped_scissor(int x, int y, zest_uint width, zest_uin
 	return rect;
 }
 
+//Packed formats whose channel bit widths differ from uniform 8/16/32-bit formats
+zest_bool zest__mtl_format_has_packed_channels(zest_format format) {
+	switch (format) {
+		case zest_format_r4g4_unorm_pack8:
+		case zest_format_r4g4b4a4_unorm_pack16:
+		case zest_format_b4g4r4a4_unorm_pack16:
+		case zest_format_r5g6b5_unorm_pack16:
+		case zest_format_b5g6r5_unorm_pack16:
+		case zest_format_r5g5b5a1_unorm_pack16:
+		case zest_format_b5g5r5a1_unorm_pack16:
+		case zest_format_a1r5g5b5_unorm_pack16:
+		case zest_format_a2r10g10b10_unorm_pack32:
+		case zest_format_a2r10g10b10_snorm_pack32:
+		case zest_format_a2r10g10b10_uscaled_pack32:
+		case zest_format_a2r10g10b10_sscaled_pack32:
+		case zest_format_a2r10g10b10_uint_pack32:
+		case zest_format_a2r10g10b10_sint_pack32:
+		case zest_format_a2b10g10r10_unorm_pack32:
+		case zest_format_a2b10g10r10_snorm_pack32:
+		case zest_format_a2b10g10r10_uscaled_pack32:
+		case zest_format_a2b10g10r10_sscaled_pack32:
+		case zest_format_a2b10g10r10_uint_pack32:
+		case zest_format_a2b10g10r10_sint_pack32:
+		case zest_format_b10g11r11_ufloat_pack32:
+		case zest_format_e5b9g9r9_ufloat_pack32:
+			return ZEST_TRUE;
+		default:
+			return ZEST_FALSE;
+	}
+}
+
 //Metal copies the bits between two formats with the same channels and size. Between two that only match in size it gives wrong bytes and says nothing.
 zest_bool zest__mtl_formats_copy_compatible(zest_format source, zest_format destination) {
 	if (source == destination) return ZEST_TRUE;
+	//Packed formats with non-uniform channel widths only copy to themselves
+	if (zest__mtl_format_has_packed_channels(source) || zest__mtl_format_has_packed_channels(destination)) return ZEST_FALSE;
 	int channels[2], bytes_per_pixel[2], block_width[2], block_height[2], bytes_per_block[2];
 	zest_GetFormatPixelData(source, &channels[0], &bytes_per_pixel[0], &block_width[0], &block_height[0], &bytes_per_block[0]);
 	zest_GetFormatPixelData(destination, &channels[1], &bytes_per_pixel[1], &block_width[1], &block_height[1], &bytes_per_block[1]);
-	//A format the table gives no size, as it does every depth and packed format, can only be copied to itself
+	//A format the table gives no size, as it does every depth format, can only be copied to itself
 	if (!bytes_per_block[0]) return ZEST_FALSE;
 	return channels[0] == channels[1] && bytes_per_pixel[0] == bytes_per_pixel[1] && block_width[0] == block_width[1] && block_height[0] == block_height[1] && bytes_per_block[0] == bytes_per_block[1];
+}
+
+//Returns block dimensions and byte size for a buffer-to-image copy, including depth/stencil planes
+zest_bool zest__mtl_copy_format_data(zest_format format, zest_image_aspect_flags aspect, zest_size *out_block_width, zest_size *out_block_height, zest_size *out_block_bytes) {
+	int channels, bytes_per_pixel, block_width, block_height, bytes_per_block;
+	zest_GetFormatPixelData(format, &channels, &bytes_per_pixel, &block_width, &block_height, &bytes_per_block);
+	if (bytes_per_block > 0) {
+		*out_block_width = (zest_size)block_width;
+		*out_block_height = (zest_size)block_height;
+		*out_block_bytes = (zest_size)bytes_per_block;
+		return ZEST_TRUE;
+	}
+	*out_block_width = 1;
+	*out_block_height = 1;
+	switch (format) {
+		case zest_format_d16_unorm: *out_block_bytes = 2; return ZEST_TRUE;
+		case zest_format_d32_sfloat: *out_block_bytes = 4; return ZEST_TRUE;
+		case zest_format_s8_uint: *out_block_bytes = 1; return ZEST_TRUE;
+		case zest_format_x8_d24_unorm_pack32:
+		case zest_format_d24_unorm_s8_uint:
+		case zest_format_d32_sfloat_s8_uint:
+			*out_block_bytes = ZEST__FLAGGED(aspect, zest_image_aspect_stencil_bit) ? 1 : 4;
+			return ZEST_TRUE;
+		default:
+			*out_block_bytes = 0;
+			return ZEST_FALSE;
+	}
 }
 
 zest_bool zest__mtl_is_unsigned_integer_format(zest_format format) {
@@ -2257,6 +2335,7 @@ void *zest__mtl_new_device_backend(zest_device device) {
 	pthread_mutex_init(&backend->shader_compiler_lock, NULL);
 	pthread_mutex_init(&backend->pipeline_lock, NULL);
 	pthread_mutex_init(&backend->texture_view_lock, NULL);
+	pthread_mutex_init(&backend->validation_errors_lock, NULL);
 	return backend;
 }
 
@@ -2385,6 +2464,7 @@ void zest__mtl_cleanup_device_backend(zest_device device) {
 	pthread_mutex_destroy(&backend->shader_compiler_lock);
 	pthread_mutex_destroy(&backend->pipeline_lock);
 	pthread_mutex_destroy(&backend->texture_view_lock);
+	pthread_mutex_destroy(&backend->validation_errors_lock);
 	ZEST__FREE(device->allocator, backend);
 	device->backend = NULL;
 }
@@ -2442,6 +2522,7 @@ void zest__mtl_cleanup_queue_backend(zest_device device, zest_queue queue) {
 		[backend->queue removeResidencySet:device_backend->residency_set];
 	}
 	ZEST_MTL_RELEASE(backend->blit_encoder);
+	ZEST_MTL_RELEASE(backend->compute_encoder);
 	ZEST_MTL_RELEASE(backend->command_buffer);
 	ZEST_MTL_RELEASE(backend->fence);
 	ZEST_MTL_RELEASE(backend->queue);
@@ -2520,17 +2601,26 @@ void zest__mtl_cleanup_context_queue_backend(zest_context context, zest_context_
 	if (!backend) return;
 	zest_mtl_device_backend_t *device_backend = ZEST_MTL_BACKEND(device, context->device);
 	pthread_mutex_lock(&device_backend->committed_lock);
-	zest__mtl_reap_queue_batches(backend, ZEST_TRUE);
-	zest_ForEachFrameInFlight(frame_in_flight) {
-		zest_vec_free(context->allocator, backend->committed[frame_in_flight]);
-	}
 	if (backend->previous_queue) {
 		backend->previous_queue->next_queue = backend->next_queue;
 	} else {
 		device_backend->first_context_queue = backend->next_queue;
 	}
 	if (backend->next_queue) backend->next_queue->previous_queue = backend->previous_queue;
+	backend->previous_queue = NULL;
+	backend->next_queue = NULL;
 	pthread_mutex_unlock(&device_backend->committed_lock);
+	//Unlinked from the device list first so finish callbacks and releases run outside committed_lock
+	zest_mtl_reap_entry_t entries[ZEST__MTL_REAP_BATCH_COUNT];
+	for (;;) {
+		zest_uint entry_count = 0;
+		zest_bool more = zest__mtl_take_queue_batches(backend, ZEST_TRUE, entries, &entry_count, ZEST__MTL_REAP_BATCH_COUNT);
+		if (entry_count) zest__mtl_complete_reaped_batches(context->device, entries, entry_count);
+		if (!more) break;
+	}
+	zest_ForEachFrameInFlight(frame_in_flight) {
+		zest_vec_free(context->allocator, backend->committed[frame_in_flight]);
+	}
 	ZEST_MTL_RELEASE(backend->command_buffer);
 	ZEST__FREE(context->allocator, backend);
 	context_queue->backend = NULL;
@@ -2679,8 +2769,7 @@ void zest__mtl_report_command_buffer_error(zest_device device, id<MTLCommandBuff
 	} else {
 		ZEST_APPEND_LOG(log_path, "Metal gave no pass states for this failure.");
 	}
-	if (!backend->failure_alerted) {
-		backend->failure_alerted = ZEST_TRUE;
+	if (!__atomic_exchange_n(&backend->failure_alerted, ZEST_TRUE, __ATOMIC_ACQ_REL)) {
 		ZEST_ALERT("A Metal command buffer failed (%s). The log has the report.", name);
 	}
 }
@@ -3000,8 +3089,9 @@ void zest__mtl_push_committed_batch(zest_context context, zest_context_queue que
 	pthread_mutex_unlock(&device_backend->committed_lock);
 }
 
-//Reads and releases the queue's batches that have finished, with the device's committed lock held. With release_all, one still running is released unread.
-void zest__mtl_reap_queue_batches(zest_mtl_context_queue_backend_t *backend, zest_bool release_all) {
+//Moves the queue's finished batches out into out_entries, with committed_lock held. With release_all, ones still running are moved out unread.
+zest_bool zest__mtl_take_queue_batches(zest_mtl_context_queue_backend_t *backend, zest_bool release_all, zest_mtl_reap_entry_t *out_entries, zest_uint *entry_count, zest_uint capacity) {
+	zest_bool more = ZEST_FALSE;
 	zest_ForEachFrameInFlight(frame_in_flight) {
 		zest_mtl_committed_batch_t *committed = backend->committed[frame_in_flight];
 		zest_uint committed_count = zest_vec_size(committed);
@@ -3009,63 +3099,98 @@ void zest__mtl_reap_queue_batches(zest_mtl_context_queue_backend_t *backend, zes
 		for (zest_uint batch_index = 0; batch_index != committed_count; ++batch_index) {
 			zest_mtl_committed_batch_t batch = committed[batch_index];
 			zest_bool finished = [batch.command_buffer status] >= MTLCommandBufferStatusCompleted || [batch.event signaledValue] >= batch.value;
-			if (finished) {
-				//The status reads completed before the completed handlers run, and the debug layer still uses the buffer's render targets in them
-				[batch.command_buffer waitUntilCompleted];
-				NSInteger error_code = MTLCommandBufferErrorNone;
-				@autoreleasepool {
-					zest__mtl_finish_command_buffer(backend->device, batch.command_buffer, &error_code);
+			if (finished || release_all) {
+				if (*entry_count < capacity) {
+					if (finished) {
+						//The status reads completed before the completed handlers run, and the debug layer still uses the buffer's render targets in them
+						[batch.command_buffer waitUntilCompleted];
+						//Advance failed events and flag device loss before releasing committed_lock so waiters unblock and batch.context isn't touched outside the lock
+						zest_bool forced_failure = batch.command_buffer == zest__mtl_forced_failed_command_buffer;
+						if ([batch.command_buffer status] != MTLCommandBufferStatusCompleted || forced_failure) {
+							NSInteger error_code = forced_failure ? zest__mtl_forced_command_buffer_error : ([batch.command_buffer error] ? [[batch.command_buffer error] code] : MTLCommandBufferErrorInternal);
+							if ([batch.event signaledValue] < batch.value) [batch.event setSignaledValue:batch.value];
+							if (batch.signal_event && [batch.signal_event signaledValue] < batch.signal_value) [batch.signal_event setSignaledValue:batch.signal_value];
+							if (error_code == MTLCommandBufferErrorDeviceRemoved) zest__mtl_report_device_lost(batch.context);
+						}
+					}
+					out_entries[*entry_count].batch = batch;
+					out_entries[*entry_count].finished = finished;
+					(*entry_count)++;
+					continue;
 				}
-				//A failed batch may never reach its signals, which would leave every wait on them to run out its timeout
-				if (error_code != MTLCommandBufferErrorNone) {
-					if ([batch.event signaledValue] < batch.value) [batch.event setSignaledValue:batch.value];
-					if (batch.signal_event && [batch.signal_event signaledValue] < batch.signal_value) [batch.signal_event setSignaledValue:batch.signal_value];
-					if (error_code == MTLCommandBufferErrorDeviceRemoved) zest__mtl_report_device_lost(batch.context);
-				}
-			} else if (!release_all) {
-				committed[kept_count++] = batch;
-				continue;
+				more = ZEST_TRUE;
 			}
-			[batch.command_buffer release];
-			[batch.event release];
-			[batch.signal_event release];
-			[batch.drawable_texture release];
+			committed[kept_count++] = batch;
 		}
 		if (kept_count != committed_count) {
 			zest_vec_trim(committed, committed_count - kept_count);
 		}
 	}
+	return more;
+}
+
+//Called without committed_lock, so user report callbacks and validation logging never run under the lock
+void zest__mtl_complete_reaped_batches(zest_device device, const zest_mtl_reap_entry_t *entries, zest_uint entry_count) {
+	for (zest_uint entry_index = 0; entry_index != entry_count; ++entry_index) {
+		zest_mtl_committed_batch_t batch = entries[entry_index].batch;
+		if (entries[entry_index].finished) {
+			@autoreleasepool {
+				zest__mtl_finish_command_buffer(device, batch.command_buffer, NULL);
+			}
+		}
+		[batch.command_buffer release];
+		[batch.event release];
+		[batch.signal_event release];
+		[batch.drawable_texture release];
+	}
 }
 
 void zest__mtl_reap_command_buffers(zest_context context, zest_context_queue queue, zest_bool release_all) {
 	zest_mtl_device_backend_t *device_backend = ZEST_MTL_BACKEND(device, context->device);
-	pthread_mutex_lock(&device_backend->committed_lock);
-	zest__mtl_reap_queue_batches(ZEST_MTL_BACKEND(context_queue, queue), release_all);
-	pthread_mutex_unlock(&device_backend->committed_lock);
+	zest_mtl_context_queue_backend_t *queue_backend = ZEST_MTL_BACKEND(context_queue, queue);
+	zest_mtl_reap_entry_t entries[ZEST__MTL_REAP_BATCH_COUNT];
+	for (;;) {
+		zest_uint entry_count = 0;
+		pthread_mutex_lock(&device_backend->committed_lock);
+		zest_bool more = zest__mtl_take_queue_batches(queue_backend, release_all, entries, &entry_count, ZEST__MTL_REAP_BATCH_COUNT);
+		pthread_mutex_unlock(&device_backend->committed_lock);
+		if (entry_count) zest__mtl_complete_reaped_batches(context->device, entries, entry_count);
+		if (!more) break;
+	}
 }
 
 //Walks the backend's own list, as the contexts' queue maps belong to the threads that drive those contexts
 void zest__mtl_reap_device_command_buffers(zest_device device) {
 	zest_mtl_device_backend_t *device_backend = ZEST_MTL_BACKEND(device, device);
-	pthread_mutex_lock(&device_backend->committed_lock);
-	for (zest_mtl_context_queue_backend_t *backend = device_backend->first_context_queue; backend; backend = backend->next_queue) {
-		zest__mtl_reap_queue_batches(backend, ZEST_FALSE);
+	zest_mtl_reap_entry_t entries[ZEST__MTL_REAP_BATCH_COUNT];
+	for (;;) {
+		zest_uint entry_count = 0;
+		zest_bool more = ZEST_FALSE;
+		pthread_mutex_lock(&device_backend->committed_lock);
+		for (zest_mtl_context_queue_backend_t *backend = device_backend->first_context_queue; backend; backend = backend->next_queue) {
+			if (zest__mtl_take_queue_batches(backend, ZEST_FALSE, entries, &entry_count, ZEST__MTL_REAP_BATCH_COUNT)) {
+				more = ZEST_TRUE;
+				break;
+			}
+		}
+		pthread_mutex_unlock(&device_backend->committed_lock);
+		if (entry_count) zest__mtl_complete_reaped_batches(device, entries, entry_count);
+		if (!more) break;
 	}
-	pthread_mutex_unlock(&device_backend->committed_lock);
 }
 
 //Each batch takes a new command buffer from its device queue, so all a context queue keeps is the batches it has committed
 void zest__mtl_reset_queue_command_pool(zest_context context, zest_context_queue queue, zest_bool release_resources) {
 	zest_mtl_context_queue_backend_t *backend = ZEST_MTL_BACKEND(context_queue, queue);
 	zest_mtl_device_backend_t *device_backend = ZEST_MTL_BACKEND(device, context->device);
-	pthread_mutex_lock(&device_backend->committed_lock);
-	zest__mtl_reap_queue_batches(backend, release_resources);
+	zest__mtl_reap_command_buffers(context, queue, release_resources);
 	if (release_resources) {
+		pthread_mutex_lock(&device_backend->committed_lock);
 		zest_ForEachFrameInFlight(frame_in_flight) {
 			zest_vec_free(context->allocator, backend->committed[frame_in_flight]);
 		}
+		pthread_mutex_unlock(&device_backend->committed_lock);
 	}
-	pthread_mutex_unlock(&device_backend->committed_lock);
 }
 
 //A queue runs its command buffers in order, so an empty one that has finished means everything before it has too
@@ -3605,7 +3730,8 @@ zest_bool zest__mtl_pipeline_description(zest_device device, zest_pipeline_templ
 		snprintf(out_error, error_size, "The pipeline %s draws %u views but its render pass has %u. They must match, as on Vulkan.", name, zloc__count_bits(pipeline_template->view_mask), zloc__count_bits(rendering_info->view_mask));
 		return ZEST_FALSE;
 	}
-	zest_uint view_count = pipeline_template->view_mask ? zloc__count_bits(pipeline_template->view_mask) : 1;
+	zest_bool multiview = pipeline_template->view_mask != 0;
+	zest_uint view_count = multiview ? zloc__count_bits(pipeline_template->view_mask) : 1;
 
 	zest_hasher_t hasher;
 	zest__hash_initialise(&hasher, ZEST_HASH_SEED);
@@ -3643,8 +3769,9 @@ zest_bool zest__mtl_pipeline_description(zest_device device, zest_pipeline_templ
 	key.rasterization_enabled = rasterization->rasterizer_discard_enable ? ZEST_FALSE : ZEST_TRUE;
 	[descriptor setRasterizationEnabled:key.rasterization_enabled ? YES : NO];
 	key.view_count = view_count;
+	key.multiview = multiview;
 	//Metal won't build a vertex function that writes the layer without its input topology
-	key.input_topology = view_count > 1 ? zest__mtl_primitive_topology_class(topology) : MTLPrimitiveTopologyClassUnspecified;
+	key.input_topology = multiview ? zest__mtl_primitive_topology_class(topology) : MTLPrimitiveTopologyClassUnspecified;
 	[descriptor setInputPrimitiveTopology:key.input_topology];
 	zest__hasher_add(&hasher, &key, sizeof(key));
 	*out_key = (zest_key)zest__get_hash(&hasher);
@@ -3665,6 +3792,8 @@ zest_bool zest__mtl_pipeline_description(zest_device device, zest_pipeline_templ
 	out_backend->depth_bias[1] = rasterization->depth_bias_clamp;
 	out_backend->depth_bias[2] = rasterization->depth_bias_slope_factor;
 	out_backend->view_count = view_count;
+	out_backend->first_view = multiview ? (zest_uint)__builtin_ctz(pipeline_template->view_mask) : 0;
+	out_backend->multiview = multiview;
 	return ZEST_TRUE;
 }
 
@@ -4488,8 +4617,7 @@ zest_bool zest__mtl_copy_buffer_regions_to_image(zest_queue queue, zest_buffer_i
 	id<MTLBuffer> source = zest__mtl_buffer_object(buffer);
 	zest_bool is_3d = [texture textureType] == MTLTextureType3D;
 	zest_uint layer_limit = is_3d ? 1 : image->info.layer_count;
-	int channels, bytes_per_pixel, block_width, block_height, bytes_per_block;
-	zest_GetFormatPixelData(image->info.format, &channels, &bytes_per_pixel, &block_width, &block_height, &bytes_per_block);
+	//Validate every region up front so a bad region never leaves earlier ones encoded
 	for (zest_uint region_index = 0; region_index != regions_count; ++region_index) {
 		const zest_buffer_image_copy_t *region = &regions[region_index];
 		if (region->mip_level >= image->info.mip_levels) {
@@ -4500,23 +4628,70 @@ zest_bool zest__mtl_copy_buffer_regions_to_image(zest_queue queue, zest_buffer_i
 			ZEST_ASSERT_OR_VALIDATE(ZEST_FALSE, device, "A buffer to image copy region's array layers are empty or outside the image.", ZEST_FALSE);
 			return ZEST_FALSE;
 		}
-		//A row length or image height of 0 means the buffer is packed as tightly as the region
-		zest_size row_texels = region->buffer_row_length ? region->buffer_row_length : region->image_extent.width;
-		zest_size image_rows = region->buffer_image_height ? region->buffer_image_height : region->image_extent.height;
-		zest_size bytes_per_row = block_width > 1 ? ((row_texels + block_width - 1) / block_width) * bytes_per_block : row_texels * bytes_per_pixel;
-		zest_size rows_per_image = block_height > 1 ? (image_rows + block_height - 1) / block_height : image_rows;
-		zest_size bytes_per_image = bytes_per_row * rows_per_image;
+		zest_size mip_width = ZEST__MAX((zest_size)image->info.extent.width >> region->mip_level, 1);
+		zest_size mip_height = ZEST__MAX((zest_size)image->info.extent.height >> region->mip_level, 1);
+		zest_size mip_depth = is_3d ? ZEST__MAX((zest_size)image->info.extent.depth >> region->mip_level, 1) : 1;
 		zest_size depth = region->image_extent.depth ? region->image_extent.depth : 1;
-		zest_size region_size = bytes_per_image * depth * region->layer_count;
-		zest_size region_start = src_offset + region->buffer_offset;
-		if (region_start < buffer->memory_offset || region_start - buffer->memory_offset > buffer->size || region_size > buffer->size - (region_start - buffer->memory_offset)) {
+		if (region->image_offset.x < 0 || region->image_offset.y < 0 || region->image_offset.z < 0 || !region->image_extent.width || !region->image_extent.height ||
+			(zest_size)region->image_offset.x + region->image_extent.width > mip_width || (zest_size)region->image_offset.y + region->image_extent.height > mip_height ||
+			(zest_size)region->image_offset.z + depth > mip_depth) {
+			ZEST_ASSERT_OR_VALIDATE(ZEST_FALSE, device, "A buffer to image copy region's offset and extent don't fit inside its mip level.", ZEST_FALSE);
+			return ZEST_FALSE;
+		}
+		if ((region->buffer_row_length && region->buffer_row_length < region->image_extent.width) || (region->buffer_image_height && region->buffer_image_height < region->image_extent.height)) {
+			ZEST_ASSERT_OR_VALIDATE(ZEST_FALSE, device, "A buffer to image copy region's buffer row length or image height is smaller than its extent.", ZEST_FALSE);
+			return ZEST_FALSE;
+		}
+		zest_size block_width, block_height, block_bytes;
+		if (!zest__mtl_copy_format_data(image->info.format, region->image_aspect, &block_width, &block_height, &block_bytes)) {
+			ZEST_ASSERT_OR_VALIDATE(ZEST_FALSE, device, "Image format has no pixel byte size for buffer to image copy on the Metal backend.", ZEST_FALSE);
+			return ZEST_FALSE;
+		}
+		zest_size blocks_wide = ((zest_size)region->image_extent.width + block_width - 1) / block_width;
+		zest_size blocks_high = ((zest_size)region->image_extent.height + block_height - 1) / block_height;
+		zest_size row_texels = region->buffer_row_length ? (zest_size)region->buffer_row_length : (zest_size)region->image_extent.width;
+		zest_size image_rows = region->buffer_image_height ? (zest_size)region->buffer_image_height : (zest_size)region->image_extent.height;
+		zest_size row_blocks = (row_texels + block_width - 1) / block_width;
+		zest_size slice_rows = (image_rows + block_height - 1) / block_height;
+		zest_size row_bytes = blocks_wide * block_bytes;
+		zest_size bytes_per_row = row_blocks * block_bytes;
+		//Checked against what remains of the buffer instead of adding offsets, so huge strides or offsets can't wrap past the check
+		zest_bool fits = src_offset >= buffer->memory_offset && src_offset - buffer->memory_offset <= buffer->size;
+		zest_size remaining = fits ? buffer->size - (src_offset - buffer->memory_offset) : 0;
+		fits = fits && region->buffer_offset <= remaining && row_bytes <= remaining - region->buffer_offset;
+		if (fits) {
+			zest_size tail_space = remaining - region->buffer_offset - row_bytes;
+			zest_size prior_slices = (zest_size)region->layer_count * depth - 1;
+			if (prior_slices && slice_rows > (~(zest_size)0 - (blocks_high - 1)) / prior_slices) {
+				fits = ZEST_FALSE;
+			} else {
+				zest_size rows_after_first = prior_slices * slice_rows + (blocks_high - 1);
+				fits = rows_after_first == 0 || bytes_per_row <= tail_space / rows_after_first;
+			}
+		}
+		if (!fits) {
 			ZEST_ASSERT_OR_VALIDATE(ZEST_FALSE, device, "A buffer to image copy region reads past the end of its source buffer.", ZEST_FALSE);
 			return ZEST_FALSE;
 		}
+	}
+	for (zest_uint region_index = 0; region_index != regions_count; ++region_index) {
+		const zest_buffer_image_copy_t *region = &regions[region_index];
+		zest_size block_width, block_height, block_bytes;
+		zest__mtl_copy_format_data(image->info.format, region->image_aspect, &block_width, &block_height, &block_bytes);
+		//A row length or image height of 0 means the buffer is packed as tightly as the region
+		zest_size row_texels = region->buffer_row_length ? (zest_size)region->buffer_row_length : (zest_size)region->image_extent.width;
+		zest_size image_rows = region->buffer_image_height ? (zest_size)region->buffer_image_height : (zest_size)region->image_extent.height;
+		zest_size bytes_per_row = ((row_texels + block_width - 1) / block_width) * block_bytes;
+		zest_size rows_per_image = (image_rows + block_height - 1) / block_height;
+		zest_size bytes_per_image = bytes_per_row * rows_per_image;
+		zest_size depth = region->image_extent.depth ? region->image_extent.depth : 1;
+		zest_size region_start = src_offset + region->buffer_offset;
 		id<MTLBlitCommandEncoder> encoder = zest__mtl_queue_blit_encoder(queue);
 		MTLBlitOption option = zest__mtl_blit_option(image->info.format, region->image_aspect);
+		//Metal ignores sourceBytesPerImage for 2D textures and expects 0 so tightly packed trailing rows aren't over-checked
+		NSUInteger source_bytes_per_image = is_3d ? (NSUInteger)bytes_per_image : 0;
 		for (zest_uint layer = 0; layer != region->layer_count; ++layer) {
-			[encoder copyFromBuffer:source sourceOffset:(NSUInteger)(region_start + layer * bytes_per_image * depth) sourceBytesPerRow:(NSUInteger)bytes_per_row sourceBytesPerImage:(NSUInteger)bytes_per_image
+			[encoder copyFromBuffer:source sourceOffset:(NSUInteger)(region_start + layer * bytes_per_image * depth) sourceBytesPerRow:(NSUInteger)bytes_per_row sourceBytesPerImage:source_bytes_per_image
 				sourceSize:MTLSizeMake(region->image_extent.width, region->image_extent.height, depth) toTexture:texture destinationSlice:is_3d ? 0 : region->base_array_layer + layer destinationLevel:region->mip_level
 				destinationOrigin:MTLOriginMake(region->image_offset.x, region->image_offset.y, region->image_offset.z) options:option];
 		}
@@ -4590,6 +4765,10 @@ zest_bool zest__mtl_copy_image_to_bitmap(zest_device device, zest_image src_imag
 	id<MTLTexture> texture = ZEST_MTL_BACKEND(image, src_image)->texture;
 	int channels, bytes_per_pixel, block_width, block_height, bytes_per_block;
 	zest_GetFormatPixelData(src_image->info.format, &channels, &bytes_per_pixel, &block_width, &block_height, &bytes_per_block);
+	if (!bytes_per_block) {
+		ZEST_ASSERT_OR_VALIDATE(ZEST_FALSE, device, "zest_CopyImageToBitmap doesn't have a pixel byte size for this image format on the Metal backend.", ZEST_FALSE);
+		return ZEST_FALSE;
+	}
 	zest_size width = src_image->info.extent.width;
 	zest_size height = src_image->info.extent.height;
 	zest_size bytes_per_row = block_width > 1 ? ((width + block_width - 1) / block_width) * bytes_per_block : width * bytes_per_pixel;
@@ -4910,7 +5089,7 @@ zest_bool zest__mtl_begin_render_pass(const zest_command_list command_list, zest
 			if (!first_texture) first_texture = texture;
 		}
 		//Each view draws into the layer of its index
-		if (view_mask) [descriptor setRenderTargetArrayLength:zloc__count_bits(view_mask)];
+		if (view_mask) [descriptor setRenderTargetArrayLength:zloc__scan_reverse(view_mask) + 1];
 		zest_bool sampled = zest__mtl_profile_render_encoder(command_list, descriptor);
 		backend->render_encoder = [[backend->command_buffer renderCommandEncoderWithDescriptor:descriptor] retain];
 		if (sampled) [[[descriptor sampleBufferAttachments] objectAtIndexedSubscript:0] setSampleBuffer:nil];
@@ -5051,9 +5230,9 @@ zest_bool zest__mtl_flush_render_state(const zest_command_list command_list) {
 		[encoder setFrontFacingWinding:pipeline_backend->winding];
 		[encoder setTriangleFillMode:pipeline_backend->fill_mode];
 		[encoder setDepthClipMode:pipeline_backend->depth_clip_mode];
-		if (pipeline_backend->view_count > 1) {
+		if (pipeline_backend->multiview) {
 			//The converted stages split each instance into a view and an instance with these
-			zest_uint view_mask[2] = { 0, pipeline_backend->view_count };
+			zest_uint view_mask[2] = { pipeline_backend->first_view, pipeline_backend->view_count };
 			[encoder setVertexBytes:view_mask length:sizeof(view_mask) atIndex:ZEST__MTL_VIEW_MASK_BUFFER_INDEX];
 			[encoder setFragmentBytes:view_mask length:sizeof(view_mask) atIndex:ZEST__MTL_VIEW_MASK_BUFFER_INDEX];
 		}
@@ -5268,7 +5447,7 @@ void zest__mtl_draw_indirect_commands(const zest_command_list command_list, zest
 	}
 	if (!zest__mtl_flush_render_state(command_list)) return;
 	zest_mtl_pipeline_backend_t *pipeline_backend = ZEST_MTL_BACKEND(pipeline, backend->bind_state.pipeline);
-	if (pipeline_backend->view_count > 1) {
+	if (pipeline_backend->multiview) {
 		char message[256];
 		snprintf(message, sizeof(message), "%s can't draw in a multiview pass on the Metal backend, as each view is an instance and the instance count is in the GPU buffer. Use zest_cmd_Draw or zest_cmd_DrawIndexed.", indexed ? "zest_cmd_DrawIndexedIndirect" : "zest_cmd_DrawIndirect");
 		zest__log_validation_error(device, message);
@@ -5343,17 +5522,25 @@ zest_bool zest__mtl_upload_buffer(const zest_command_list command_list, zest_buf
 	return ZEST_TRUE;
 }
 
+zest_image zest__mtl_node_image(zest_resource_node node) {
+	return node->view && node->view->image ? node->view->image : &node->image;
+}
+
 //Copies the first layer of one mip, as the other backends do
 void zest__mtl_record_mip_copy(const zest_command_list command_list, zest_resource_node src, zest_resource_node dst, zest_uint mip) {
-	zest_uint mip_width = ZEST__MAX(src->image.info.extent.width >> mip, 1u);
-	zest_uint mip_height = ZEST__MAX(src->image.info.extent.height >> mip, 1u);
-	[zest__mtl_pass_blit_encoder(command_list) copyFromTexture:ZEST_MTL_BACKEND(image, &src->image)->texture sourceSlice:0 sourceLevel:mip sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(mip_width, mip_height, 1)
-		toTexture:ZEST_MTL_BACKEND(image, &dst->image)->texture destinationSlice:0 destinationLevel:mip destinationOrigin:MTLOriginMake(0, 0, 0)];
+	zest_image source = zest__mtl_node_image(src);
+	zest_image destination = zest__mtl_node_image(dst);
+	zest_uint mip_width = ZEST__MAX(source->info.extent.width >> mip, 1u);
+	zest_uint mip_height = ZEST__MAX(source->info.extent.height >> mip, 1u);
+	[zest__mtl_pass_blit_encoder(command_list) copyFromTexture:ZEST_MTL_BACKEND(image, source)->texture sourceSlice:0 sourceLevel:mip sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(mip_width, mip_height, 1)
+		toTexture:ZEST_MTL_BACKEND(image, destination)->texture destinationSlice:0 destinationLevel:mip destinationOrigin:MTLOriginMake(0, 0, 0)];
 }
 
 void zest__mtl_copy_image_mip(const zest_command_list command_list, zest_resource_node src, zest_resource_node dst, zest_uint mip_to_copy, zest_supported_shader_stages read_by_stages) {
 	(void)read_by_stages;
-	if (!zest__mtl_formats_copy_compatible(src->image.info.format, dst->image.info.format)) {
+	zest_image source = zest__mtl_node_image(src);
+	zest_image destination = zest__mtl_node_image(dst);
+	if (!zest__mtl_formats_copy_compatible(source->info.format, destination->info.format)) {
 		zest__mtl_report_unavailable(command_list->context->device, "zest_cmd_CopyImageMip needs two formats with the same channels and bytes per pixel on the Metal backend. Use zest_cmd_BlitImageMip to convert between formats.");
 		return;
 	}
@@ -5363,8 +5550,8 @@ void zest__mtl_copy_image_mip(const zest_command_list command_list, zest_resourc
 //Vulkan's version is a nearest filtered blit between mips of the same size, which is a copy when the formats are the same and a conversion when they aren't
 void zest__mtl_blit_image_mip(const zest_command_list command_list, zest_resource_node src, zest_resource_node dst, zest_uint mip_to_blit, zest_supported_shader_stages read_by_stages) {
 	(void)read_by_stages;
-	zest_image source = &src->image;
-	zest_image destination = &dst->image;
+	zest_image source = zest__mtl_node_image(src);
+	zest_image destination = zest__mtl_node_image(dst);
 	if (source->info.format == destination->info.format) {
 		zest__mtl_record_mip_copy(command_list, src, dst, mip_to_blit);
 		return;
@@ -6011,13 +6198,20 @@ void zest__mtl_write_timestamp(const zest_command_list command_list, zest_gpu_pr
 	if (backend->profile_last_encoder != ZEST_INVALID) query_encoders[query_index] = backend->profile_last_encoder * 2 + 1;
 }
 
+zest_u64 zest__mtl_valid_timestamp(zest_u64 timestamp) {
+	return timestamp == MTLCounterErrorValue ? 0 : timestamp;
+}
+
 //A render encoder's samples are its vertex start and end, then its fragment start and end
 zest_u64 zest__mtl_profile_encoder_tick(const MTLCounterResultTimestamp *samples, const zest_mtl_profile_encoder_t *encoder, zest_bool is_end) {
 	const MTLCounterResultTimestamp *encoder_samples = samples + encoder->first_sample;
-	if (encoder->sample_count == 2) return encoder_samples[is_end ? 1 : 0].timestamp;
-	if (!is_end) return encoder_samples[0].timestamp ? encoder_samples[0].timestamp : encoder_samples[2].timestamp;
-	//An encoder with no draws leaves its fragment samples as they were, which is 0 or an earlier frame's tick
-	return ZEST__MAX(encoder_samples[1].timestamp, encoder_samples[3].timestamp);
+	if (encoder->sample_count == 2) return zest__mtl_valid_timestamp(encoder_samples[is_end ? 1 : 0].timestamp);
+	if (!is_end) {
+		zest_u64 vertex_start = zest__mtl_valid_timestamp(encoder_samples[0].timestamp);
+		return vertex_start ? vertex_start : zest__mtl_valid_timestamp(encoder_samples[2].timestamp);
+	}
+	//An encoder with no draws leaves its fragment samples unwritten or as an earlier frame's tick
+	return ZEST__MAX(zest__mtl_valid_timestamp(encoder_samples[1].timestamp), zest__mtl_valid_timestamp(encoder_samples[3].timestamp));
 }
 
 zest_bool zest__mtl_readback_gpu_timestamps(zest_gpu_profiler_t *profiler, zest_uint fif, zest_uint query_count) {
@@ -6102,7 +6296,8 @@ void zest__mtl_set_image_name(zest_device device, zest_image image, const char *
 //A pass is a debug group on its batch's command buffer, and the encoders it opens carry its name
 void zest__mtl_begin_debug_marker(const zest_command_list command_list, const char *name) {
 	zest_mtl_command_list_backend_t *backend = ZEST_MTL_BACKEND(command_list, command_list);
-	backend->pass_label = [[NSString alloc] initWithUTF8String:name];
+	ZEST_MTL_RELEASE(backend->pass_label);
+	backend->pass_label = name ? [[NSString alloc] initWithUTF8String:name] : nil;
 	if (!backend->pass_label) backend->pass_label = [@"Unnamed Pass" retain];
 	@autoreleasepool {
 		[backend->command_buffer pushDebugGroup:backend->pass_label];
@@ -6126,8 +6321,9 @@ void *zest__mtl_get_buffer_ptr(zest_buffer buffer) {
 }
 
 void *zest__mtl_get_resource_ptr(zest_resource_node resource) {
-	if (ZEST__FLAGGED(resource->type, zest_resource_type_is_image) && resource->image.backend) {
-		return (void *)ZEST_MTL_BACKEND(image, &resource->image)->texture;
+	if (ZEST__FLAGGED(resource->type, zest_resource_type_is_image)) {
+		zest_image image = zest__mtl_node_image(resource);
+		if (image && image->backend) return (void *)ZEST_MTL_BACKEND(image, image)->texture;
 	} else if (resource->storage_buffer) {
 		return (void *)zest__mtl_buffer_object(resource->storage_buffer);
 	}

@@ -343,6 +343,72 @@ int test_metal_image_round_trip(void) {
 	//The debug font's layers are 8 pixels wide with one byte each
 	failed |= run_metal_image_round_trip(device, zest_format_r8_unorm, 8, 8, 1);
 	failed |= run_metal_image_round_trip(device, zest_format_r8g8b8a8_unorm, 1, 1, 4);
+	//Formats formerly absent from zest_GetFormatPixelData must upload and read back with non-zero byte strides
+	failed |= run_metal_image_round_trip(device, zest_format_r8_uint, 8, 8, 1);
+	failed |= run_metal_image_round_trip(device, zest_format_r16_unorm, 8, 8, 2);
+	failed |= run_metal_image_round_trip(device, zest_format_a2b10g10r10_unorm_pack32, 8, 8, 4);
+
+	//Tightly-sized strided uploads (no trailing padding after the last row) must succeed, while negative offsets and overflowing buffer offsets are rejected
+	zest_image_info_t strided_info = zest_CreateImageInfo(4, 4);
+	strided_info.format = zest_format_r8g8b8a8_unorm;
+	strided_info.flags = zest_image_preset_texture | zest_image_flag_transfer_src;
+	zest_image_handle strided_handle = zest_CreateImage(device, &strided_info);
+	zest_image strided_image = zest_GetImage(strided_handle);
+	const zest_size row_stride_bytes = 8 * 4;
+	const zest_size exact_strided_size = 3 * row_stride_bytes + 4 * 4;
+	unsigned char strided_bytes[3 * 8 * 4 + 4 * 4];
+	unsigned char expected_bytes[4 * 4 * 4];
+	memset(strided_bytes, 0xCC, sizeof(strided_bytes));
+	for (zest_uint row = 0; row != 4; ++row) {
+		for (zest_uint col = 0; col != 4; ++col) {
+			unsigned char *src_pixel = strided_bytes + row * row_stride_bytes + col * 4;
+			unsigned char *dst_pixel = expected_bytes + (row * 4 + col) * 4;
+			src_pixel[0] = dst_pixel[0] = (unsigned char)(10 + row * 20 + col);
+			src_pixel[1] = dst_pixel[1] = (unsigned char)(50 + row * 15 + col * 3);
+			src_pixel[2] = dst_pixel[2] = (unsigned char)(100 + col * 30);
+			src_pixel[3] = dst_pixel[3] = 255;
+		}
+	}
+	zest_buffer staging = zest_CreateDedicatedStagingBuffer(device, exact_strided_size, strided_bytes);
+	failed |= !strided_image || !staging;
+	if (strided_image && staging) {
+		zest_queue queue = zest_imm_BeginCommandBuffer(device, zest_queue_graphics);
+		zest_buffer_image_copy_t bad_offset = ZEST__ZERO_INIT(zest_buffer_image_copy_t);
+		bad_offset.image_aspect = zest_image_aspect_color_bit;
+		bad_offset.layer_count = 1;
+		bad_offset.image_offset.x = -1;
+		bad_offset.image_extent.width = 4;
+		bad_offset.image_extent.height = 4;
+		bad_offset.image_extent.depth = 1;
+		failed |= queue == NULL || zest_imm_CopyBufferRegionsToImage(queue, &bad_offset, 1, staging, strided_image) != ZEST_FALSE;
+
+		zest_buffer_image_copy_t overflow_offset = ZEST__ZERO_INIT(zest_buffer_image_copy_t);
+		overflow_offset.image_aspect = zest_image_aspect_color_bit;
+		overflow_offset.layer_count = 1;
+		overflow_offset.buffer_offset = ~(zest_size)0 - 4;
+		overflow_offset.image_extent.width = 4;
+		overflow_offset.image_extent.height = 4;
+		overflow_offset.image_extent.depth = 1;
+		failed |= zest_imm_CopyBufferRegionsToImage(queue, &overflow_offset, 1, staging, strided_image) != ZEST_FALSE;
+		failed |= zest_GetValidationErrorCount(device) != 2;
+		zest_ResetValidationErrors(device);
+
+		zest_buffer_image_copy_t valid_strided = ZEST__ZERO_INIT(zest_buffer_image_copy_t);
+		valid_strided.image_aspect = zest_image_aspect_color_bit;
+		valid_strided.layer_count = 1;
+		valid_strided.buffer_row_length = 8;
+		valid_strided.image_extent.width = 4;
+		valid_strided.image_extent.height = 4;
+		valid_strided.image_extent.depth = 1;
+		failed |= !zest_imm_CopyBufferRegionsToImage(queue, &valid_strided, 1, staging, strided_image);
+		failed |= !zest_imm_EndCommandBuffer(queue);
+		unsigned char read_pixels[4 * 4 * 4];
+		memset(read_pixels, 0, sizeof(read_pixels));
+		failed |= !zest_CopyImageToBitmap(device, strided_image, read_pixels);
+		failed |= memcmp(read_pixels, expected_bytes, sizeof(expected_bytes)) != 0;
+	}
+	if (staging) zest_FreeBufferNow(staging);
+	if (strided_handle.value) zest_FreeImageNow(strided_handle);
 	return failed | finish_metal_device(device);
 }
 
@@ -492,6 +558,8 @@ int test_metal_format_table(void) {
 	failed |= zest__mtl_formats_copy_compatible(zest_format_r8g8b8a8_unorm, zest_format_r32_sfloat);
 	failed |= zest__mtl_formats_copy_compatible(zest_format_r8g8b8a8_unorm, zest_format_r16g16_unorm);
 	failed |= zest__mtl_formats_copy_compatible(zest_format_r8g8b8a8_unorm, zest_format_r16g16b16a16_sfloat);
+	failed |= zest__mtl_formats_copy_compatible(zest_format_r8g8b8a8_unorm, zest_format_a2b10g10r10_unorm_pack32);
+	failed |= !zest__mtl_formats_copy_compatible(zest_format_r16_unorm, zest_format_r16_sfloat);
 	//The table has no size for a depth format, so one only copies to itself
 	failed |= !zest__mtl_formats_copy_compatible(zest_format_d32_sfloat, zest_format_d32_sfloat);
 	failed |= zest__mtl_formats_copy_compatible(zest_format_d32_sfloat, zest_format_d16_unorm);
@@ -1856,6 +1924,11 @@ static zest_image_handle metal_create_half_float_target(zest_device device, zest
 	return zest_CreateImage(device, &image_info);
 }
 
+static zest_image_view metal_provided_image_view(zest_context context, zest_resource_node resource) {
+	(void)context;
+	return ((zest_image)resource->user_data)->default_view;
+}
+
 int test_metal_image_mip_commands(void) {
 	zest_device device = zest_EndDeviceBuilder(BeginMetalTestBuilder());
 	if (!device) return 1;
@@ -1967,6 +2040,38 @@ int test_metal_image_mip_commands(void) {
 			failed = 1;
 		}
 		[blitted_texture release];
+
+		//Provider-backed resources update view->image at execution time, so mip commands must read node->view->image instead of node->image
+		zest_image_handle placeholder_handle = metal_create_mip_image(device, zest_format_r8g8b8a8_unorm);
+		zest_image_handle provided_handle = metal_create_mip_image(device, zest_format_r8g8b8a8_unorm);
+		zest_image placeholder = zest_GetImage(placeholder_handle);
+		zest_image provided = zest_GetImage(provided_handle);
+		failed |= !placeholder || !provided;
+		if (placeholder && provided) {
+			failed |= !metal_upload_mip_patterns(device, placeholder, untouched_seed);
+			failed |= !metal_upload_mip_patterns(device, provided, untouched_seed);
+			MetalMipCommandTask provider_task = {};
+			provider_task.blit = ZEST_FALSE;
+			provider_task.mip = 1;
+			if (zest_BeginCommandGraph(context, "Provider Mip Copy")) {
+				zest_resource_node source_node = zest_ImportImageResource("Mip Source", source, 0);
+				zest_resource_node destination_node = zest_ImportImageResource("Mip Destination", placeholder, metal_provided_image_view);
+				zest_SetResourceUserData(destination_node, provided);
+				zest_BeginTransferPass("Provider Mip Pass");
+				zest_ConnectInput(source_node);
+				zest_ConnectOutput(destination_node);
+				zest_SetPassTask(metal_mip_command_pass, &provider_task);
+				zest_EndPass();
+				zest_frame_graph provider_graph = zest_EndFrameGraph();
+				failed |= provider_graph == NULL || zest_FlushFrameGraphAndWait(provider_graph) != zest_semaphore_status_success || provider_task.run_count != 1;
+			} else {
+				failed = 1;
+			}
+			failed |= !metal_mip_holds_pattern(device, provided, 1, source_seed);
+			failed |= !metal_mip_holds_pattern(device, placeholder, 1, untouched_seed);
+		}
+		if (placeholder_handle.value) zest_FreeImageNow(placeholder_handle);
+		if (provided_handle.value) zest_FreeImageNow(provided_handle);
 	}
 	zest_WaitForIdleDevice(device);
 	failed |= zest_GetValidationErrorCount(device) != 0;
@@ -3993,6 +4098,18 @@ int test_metal_pipeline_state_translation(void) {
 			failed = 1;
 		}
 		zest_FreePipelineTemplate(stride_template);
+
+		//A single-bit view_mask still compiles shaders as multiview, so inputPrimitiveTopology and multiview state must stay enabled
+		zest_rendering_info_t single_view_info = colour_only;
+		single_view_info.view_mask = 1;
+		zest_pipeline_template single_view_template = zest_CreatePipelineTemplate(device, "Single Bit View Mask");
+		zest_SetPipelineDisableVertexInput(single_view_template);
+		zest_SetPipelineViewCount(single_view_template, 1);
+		failed |= !metal_describe(device, single_view_template, &single_view_info, &simple_function, &fragment_function, &description);
+		failed |= !description.backend.multiview || description.backend.view_count != 1 || description.backend.first_view != 0;
+		failed |= [description.descriptor inputPrimitiveTopology] != MTLPrimitiveTopologyClassTriangle;
+		zest_FreePipelineTemplate(single_view_template);
+
 		[description.descriptor release];
 		[description.depth_stencil release];
 	}
@@ -6538,6 +6655,25 @@ int test_metal_gpu_timestamps(void) {
 				failed = 1;
 			}
 		}
+
+		//MTLCounterErrorValue in unwritten or failed timestamp slots must resolve to 0 instead of UINT64_MAX
+		MTLCounterResultTimestamp error_samples[6];
+		error_samples[0].timestamp = MTLCounterErrorValue;
+		error_samples[1].timestamp = 4200;
+		error_samples[2].timestamp = 1000;
+		error_samples[3].timestamp = MTLCounterErrorValue;
+		error_samples[4].timestamp = 1200;
+		error_samples[5].timestamp = MTLCounterErrorValue;
+		zest_mtl_profile_encoder_t two_sample_encoder = { 0, 2 };
+		zest_mtl_profile_encoder_t four_sample_encoder = { 2, 4 };
+		failed |= zest__mtl_profile_encoder_tick(error_samples, &two_sample_encoder, ZEST_FALSE) != 0;
+		failed |= zest__mtl_profile_encoder_tick(error_samples, &two_sample_encoder, ZEST_TRUE) != 4200;
+		failed |= zest__mtl_profile_encoder_tick(error_samples, &four_sample_encoder, ZEST_FALSE) != 1000;
+		failed |= zest__mtl_profile_encoder_tick(error_samples, &four_sample_encoder, ZEST_TRUE) != 0;
+		error_samples[2].timestamp = MTLCounterErrorValue;
+		error_samples[3].timestamp = 2500;
+		failed |= zest__mtl_profile_encoder_tick(error_samples, &four_sample_encoder, ZEST_FALSE) != 1200;
+		failed |= zest__mtl_profile_encoder_tick(error_samples, &four_sample_encoder, ZEST_TRUE) != 2500;
 	}
 	zest_WaitForIdleDevice(device);
 	failed |= zest_GetValidationErrorCount(device) != 0;

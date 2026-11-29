@@ -5614,7 +5614,6 @@ void zest__vk_acquire_barrier(zest_command_list command_list, zest_execution_det
 			if (resource->linked_layout) {
 				//Update the layout in the texture
 				*resource->linked_layout = (zest_image_layout)barrier->newLayout;
-                resource->image.backend->vk_current_layout = barrier->newLayout;
                 resource->image_layout = (zest_image_layout)barrier->newLayout;
 				image->layout = (zest_image_layout)barrier->newLayout;
 				image->backend->vk_current_layout = barrier->newLayout;
@@ -5651,7 +5650,6 @@ void zest__vk_release_barrier(zest_command_list command_list, zest_execution_det
 			if (resource->linked_layout && barrier->srcQueueFamilyIndex == barrier->dstQueueFamilyIndex) {
 				//Update the layout in the texture
 				*resource->linked_layout = (zest_image_layout)barrier->newLayout;
-                resource->image.backend->vk_current_layout = barrier->newLayout;
                 resource->image_layout = (zest_image_layout)barrier->newLayout;
 				image->layout = (zest_image_layout)barrier->newLayout;
 				image->backend->vk_current_layout = barrier->newLayout;
@@ -6435,20 +6433,26 @@ void zest__vk_view_port(const zest_command_list command_list, zest_viewport_t *v
 	vkCmdSetViewport(command_list->backend->command_buffer, 0, 1, &vk_viewport);
 }
 
+ZEST_PRIVATE zest_image zest__vk_node_image(zest_resource_node node) {
+	return node->view && node->view->image ? node->view->image : &node->image;
+}
+
 void zest__vk_blit_image_mip(const zest_command_list command_list, zest_resource_node src, zest_resource_node dst, zest_uint mip_to_blit, zest_supported_shader_stages read_by_stages) {
-    ZEST_ASSERT(src->image.backend->vk_image);
-    ZEST_ASSERT(dst->image.backend->vk_image);
+    zest_image source = zest__vk_node_image(src);
+    zest_image destination = zest__vk_node_image(dst);
+    ZEST_ASSERT(source->backend && source->backend->vk_image);
+    ZEST_ASSERT(destination->backend && destination->backend->vk_image);
     if (!(command_list->backend->queue_types & zest_queue_graphics)) {
         char error[512];
         snprintf(error, sizeof(error), "zest_cmd_BlitImageMip needs the graphics queue on Vulkan, and pass %s runs on a compute or transfer queue. Use zest_cmd_CopyImageMip between mips of the same format.", command_list->pass_node ? command_list->pass_node->name : "(unknown)");
         zest__log_validation_error(command_list->context->device, error);
         return;
     }
-    VkImage src_image = src->image.backend->vk_image;
-    VkImage dst_image = dst->image.backend->vk_image;
+    VkImage src_image = source->backend->vk_image;
+    VkImage dst_image = destination->backend->vk_image;
 
-    zest_uint mip_width = ZEST__MAX(1u, src->image.info.extent.width >> mip_to_blit);
-    zest_uint mip_height = ZEST__MAX(1u, src->image.info.extent.height >> mip_to_blit);
+    zest_uint mip_width = ZEST__MAX(1u, source->info.extent.width >> mip_to_blit);
+    zest_uint mip_height = ZEST__MAX(1u, source->info.extent.height >> mip_to_blit);
 
     VkImageLayout src_current_layout = (VkImageLayout)(src->journey[src->current_state_index].usage.image_layout);
     VkImageLayout dst_current_layout = (VkImageLayout)(dst->journey[dst->current_state_index].usage.image_layout);
@@ -6461,7 +6465,7 @@ void zest__vk_blit_image_mip(const zest_command_list command_list, zest_resource
 		VK_PIPELINE_STAGE_2_TRANSFER_BIT,
         src_current_layout,
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        src->image.info.aspect_flags,
+        source->info.aspect_flags,
         mip_to_blit, 1, 1);
 	zest__vk_pipeline_barrier2(command_list->context->device, command_list->backend->command_buffer, 0, 0, 0, 0, 0, 1, &blit_src_barrier);
 
@@ -6472,7 +6476,7 @@ void zest__vk_blit_image_mip(const zest_command_list command_list, zest_resource
 		VK_PIPELINE_STAGE_2_TRANSFER_BIT,
         dst_current_layout,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        dst->image.info.aspect_flags,
+        destination->info.aspect_flags,
         mip_to_blit, 1, 1);
 	zest__vk_pipeline_barrier2(command_list->context->device, command_list->backend->command_buffer, 0, 0, 0, 0, 0, 1, &blit_dst_barrier);
 
@@ -6511,7 +6515,7 @@ void zest__vk_blit_image_mip(const zest_command_list command_list, zest_resource
 		read_stages,
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         src_current_layout,
-        src->image.info.aspect_flags,
+        source->info.aspect_flags,
         mip_to_blit, 1, 1);
 	zest__vk_pipeline_barrier2(command_list->context->device, command_list->backend->command_buffer, 0, 0, 0, 0, 0, 1, &blit_src_barrier);
 
@@ -6522,26 +6526,28 @@ void zest__vk_blit_image_mip(const zest_command_list command_list, zest_resource
 		read_stages,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         dst_current_layout,
-        dst->image.info.aspect_flags,
+        destination->info.aspect_flags,
         mip_to_blit, 1, 1);
 	zest__vk_pipeline_barrier2(command_list->context->device, command_list->backend->command_buffer, 0, 0, 0, 0, 0, 1, &blit_dst_barrier);
 }
 
 void zest__vk_copy_image_mip(const zest_command_list command_list, zest_resource_node src, zest_resource_node dst, zest_uint mip_to_copy, zest_supported_shader_stages read_by_stages) {
-    ZEST_ASSERT(src->image.backend->vk_image);
-    ZEST_ASSERT(dst->image.backend->vk_image);
+    zest_image source = zest__vk_node_image(src);
+    zest_image destination = zest__vk_node_image(dst);
+    ZEST_ASSERT(source->backend && source->backend->vk_image);
+    ZEST_ASSERT(destination->backend && destination->backend->vk_image);
     //You must ensure that when creating the images that you use usage hints to indicate that you intend to copy
     //the images. When creating a transient image resource you can set the usage hints in the zest_image_resource_info_t
     //type that you pass into zest_CreateTransientImageResource. Trying to copy images that don't have the appropriate
     //usage flags set will result in validation errors.
-    ZEST_ASSERT(src->image.info.flags & zest_image_flag_transfer_src);
-    ZEST_ASSERT(dst->image.info.flags & zest_image_flag_transfer_dst);
+    ZEST_ASSERT(source->info.flags & zest_image_flag_transfer_src);
+    ZEST_ASSERT(destination->info.flags & zest_image_flag_transfer_dst);
 
-    VkImage src_image = src->image.backend->vk_image;
-    VkImage dst_image = dst->image.backend->vk_image;
+    VkImage src_image = source->backend->vk_image;
+    VkImage dst_image = destination->backend->vk_image;
 
-    zest_uint mip_width = ZEST__MAX(1u, src->image.info.extent.width >> mip_to_copy);
-    zest_uint mip_height = ZEST__MAX(1u, src->image.info.extent.height >> mip_to_copy);
+    zest_uint mip_width = ZEST__MAX(1u, source->info.extent.width >> mip_to_copy);
+    zest_uint mip_height = ZEST__MAX(1u, source->info.extent.height >> mip_to_copy);
 
     zest_resource_usage_t *src_usage = &src->journey[src->current_state_index].usage;
     zest_resource_usage_t *dst_usage = &dst->journey[dst->current_state_index].usage;
@@ -6561,7 +6567,7 @@ void zest__vk_copy_image_mip(const zest_command_list command_list, zest_resource
 		VK_PIPELINE_STAGE_2_TRANSFER_BIT,
         src_current_layout,
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        src->image.info.aspect_flags,
+        source->info.aspect_flags,
         mip_to_copy, 1, 1);
     copy_barriers[1] = zest__vk_create_image_memory_barrier(dst_image,
         dst_current_access,
@@ -6570,7 +6576,7 @@ void zest__vk_copy_image_mip(const zest_command_list command_list, zest_resource
 		VK_PIPELINE_STAGE_2_TRANSFER_BIT,
         dst_current_layout,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        dst->image.info.aspect_flags,
+        destination->info.aspect_flags,
         mip_to_copy, 1, 1);
 	zest__vk_pipeline_barrier2(command_list->context->device, command_list->backend->command_buffer, 0, 0, 0, 0, 0, 2, copy_barriers);
 
@@ -6607,7 +6613,7 @@ void zest__vk_copy_image_mip(const zest_command_list command_list, zest_resource
 		vk_pipeline_stage_flags | src_current_stages,
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         src_current_layout,
-        src->image.info.aspect_flags,
+        source->info.aspect_flags,
         mip_to_copy, 1, 1);
     copy_barriers[1] = zest__vk_create_image_memory_barrier(dst_image,
         VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -6616,7 +6622,7 @@ void zest__vk_copy_image_mip(const zest_command_list command_list, zest_resource
 		vk_pipeline_stage_flags | dst_current_stages,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         dst_current_layout,
-        dst->image.info.aspect_flags,
+        destination->info.aspect_flags,
         mip_to_copy, 1, 1);
 	zest__vk_pipeline_barrier2(command_list->context->device, command_list->backend->command_buffer, 0, 0, 0, 0, 0, 2, copy_barriers);
 }
@@ -6652,6 +6658,7 @@ void zest__vk_bind_mesh_index_buffer(const zest_command_list command_list, zest_
 }
 
 void zest__vk_insert_compute_image_barrier(const zest_command_list command_list, zest_resource_node resource, zest_uint base_mip) {
+	zest_image image = zest__vk_node_image(resource);
 	VkImageMemoryBarrier barrier = ZEST__ZERO_INIT(VkImageMemoryBarrier);
 	barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
 	barrier.pNext = NULL;
@@ -6661,7 +6668,7 @@ void zest__vk_insert_compute_image_barrier(const zest_command_list command_list,
 	barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
 	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	barrier.image = resource->image.backend->vk_image;
+	barrier.image = image->backend->vk_image;
 	barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	barrier.subresourceRange.baseMipLevel = base_mip;
 	barrier.subresourceRange.levelCount = 1;
@@ -7408,8 +7415,9 @@ void *zest__vk_get_final_wait_ptr(zest_submission_batch_t *batch, zest_uint sema
 }
 
 void *zest__vk_get_resource_ptr(zest_resource_node resource) {
-	if (ZEST__FLAGGED(resource->type, zest_resource_type_is_image) && resource->image.backend) {
-		return (void*)resource->image.backend->vk_image;
+	if (ZEST__FLAGGED(resource->type, zest_resource_type_is_image)) {
+		zest_image image = zest__vk_node_image(resource);
+		if (image && image->backend) return (void*)image->backend->vk_image;
 	} else if(resource->storage_buffer){
 		return (void*)resource->storage_buffer->memory_pool->backend->vk_buffer;
     }

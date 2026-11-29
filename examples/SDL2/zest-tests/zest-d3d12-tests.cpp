@@ -104,10 +104,10 @@ int test_d3d12_capability_translation(void) {
 	zest_capability_flags always = zest_capability_multi_draw_indirect | zest_capability_nonuniform_storage_buffer_indexing |
 		zest_capability_nonuniform_uniform_buffer_indexing | zest_capability_nonuniform_storage_image_indexing |
 		zest_capability_nonuniform_sampled_image_indexing | zest_capability_anisotropic_filtering | zest_capability_wireframe |
-		zest_capability_image_cube_array | zest_capability_tessellation | zest_capability_geometry_shader |
-		zest_capability_fragment_stores_and_atomics | zest_capability_texture_compression_bc;
+		zest_capability_image_cube_array | zest_capability_fragment_stores_and_atomics | zest_capability_texture_compression_bc;
 	zest_capability_flags never = zest_capability_buffer_device_address | zest_capability_texture_compression_astc_ldr |
-		zest_capability_texture_compression_etc2 | zest_capability_scalar_block_layout | zest_capability_shader_int64;
+		zest_capability_texture_compression_etc2 | zest_capability_scalar_block_layout | zest_capability_shader_int64 |
+		zest_capability_tessellation | zest_capability_geometry_shader;
 	int failed = (flags & always) != always || (flags & never) != 0;
 	support.int64_shader_ops = ZEST_TRUE;
 	failed |= !(zest__dx_translate_capabilities(&support) & zest_capability_shader_int64);
@@ -211,6 +211,7 @@ int test_d3d12_layout_table(void) {
 	failed |= zest__dx_barrier_layout(zest_image_layout_depth_stencil_read_only_optimal, zest_access_shader_read_bit, zest_queue_compute) != D3D12_BARRIER_LAYOUT_SHADER_RESOURCE;
 	failed |= zest__dx_barrier_layout(zest_image_layout_read_only_optimal, zest_access_depth_stencil_attachment_read_bit | zest_access_shader_read_bit, zest_queue_graphics) != D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ;
 	failed |= zest__dx_barrier_access(zest_access_depth_stencil_attachment_write_bit | zest_access_depth_stencil_attachment_read_bit, ZEST_TRUE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE) != D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE;
+	failed |= zest__dx_barrier_access(zest_access_depth_stencil_attachment_read_bit, ZEST_TRUE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE) != D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE;
 	failed |= zest__dx_barrier_access(zest_access_depth_stencil_attachment_read_bit, ZEST_TRUE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ) != D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ;
 	failed |= zest__dx_barrier_sync(zest_pipeline_stage_transfer_bit, ZEST_FALSE) != (D3D12_BARRIER_SYNC_COPY | D3D12_BARRIER_SYNC_RESOLVE);
 	failed |= zest__dx_normalise_sync(zest__dx_barrier_sync(zest_pipeline_stage_transfer_bit, ZEST_FALSE), D3D12_BARRIER_ACCESS_COPY_DEST) != D3D12_BARRIER_SYNC_COPY;
@@ -1686,6 +1687,28 @@ int test_d3d12_pipeline_state_translation(void) {
 		}
 		backend->support.triangle_fan = saved_triangle_fan;
 		backend->support.view_instancing_tier = saved_view_instancing_tier;
+
+		//Constant alpha maps to BLEND_FACTOR in alpha slots and requires OPTIONS13::AlphaBlendFactorSupported in colour slots
+		failed |= zest__dx_blend_factor(zest_blend_factor_constant_alpha, ZEST_TRUE) != D3D12_BLEND_BLEND_FACTOR;
+		failed |= zest__dx_blend_factor(zest_blend_factor_one_minus_constant_alpha, ZEST_TRUE) != D3D12_BLEND_INV_BLEND_FACTOR;
+		failed |= zest__dx_blend_factor(zest_blend_factor_constant_alpha, ZEST_FALSE) != D3D12_BLEND_ALPHA_FACTOR;
+		failed |= zest__dx_blend_factor(zest_blend_factor_one_minus_constant_alpha, ZEST_FALSE) != D3D12_BLEND_INV_ALPHA_FACTOR;
+		zest_bool saved_alpha_blend_factor = backend->support.alpha_blend_factor;
+		backend->support.alpha_blend_factor = ZEST_FALSE;
+		zest_pipeline_template blend_template = zest_CreatePipelineTemplate(device, "Constant Alpha Blend");
+		zest_SetPipelineDisableVertexInput(blend_template);
+		blend_template->color_blend_attachment.blend_enable = ZEST_TRUE;
+		blend_template->color_blend_attachment.src_alpha_blend_factor = zest_blend_factor_constant_alpha;
+		blend_template->color_blend_attachment.dst_alpha_blend_factor = zest_blend_factor_one_minus_constant_alpha;
+		failed |= !zest__dx_pipeline_description(device, blend_template, &colour_only, &simple_reflection, &description, elements, error, sizeof(error));
+		failed |= description.BlendState.RenderTarget[0].SrcBlendAlpha != D3D12_BLEND_BLEND_FACTOR;
+		failed |= description.BlendState.RenderTarget[0].DestBlendAlpha != D3D12_BLEND_INV_BLEND_FACTOR;
+		blend_template->color_blend_attachment.src_color_blend_factor = zest_blend_factor_constant_alpha;
+		error[0] = 0;
+		failed |= zest__dx_pipeline_description(device, blend_template, &colour_only, &simple_reflection, &description, elements, error, sizeof(error)) != ZEST_FALSE;
+		failed |= strstr(error, "constant alpha") == NULL;
+		zest_FreePipelineTemplate(blend_template);
+		backend->support.alpha_blend_factor = saved_alpha_blend_factor;
 	}
 	ZEST_DX_RELEASE(translation_dxil);
 	ZEST_DX_RELEASE(simple_dxil);
@@ -4570,6 +4593,13 @@ int test_d3d12_generate_mipmaps(void) {
 	failed |= check_cube_mips(device);
 	if (image_handle.value) {
 		zest_image image = zest_GetImage(image_handle);
+		//A compute queue can't draw mips and must be refused cleanly before any D3D12 commands are recorded
+		zest_queue compute_queue = zest_imm_BeginCommandBuffer(device, zest_queue_compute);
+		failed |= compute_queue == NULL || zest_imm_GenerateMipMaps(compute_queue, image) != ZEST_FALSE;
+		failed |= !zest_imm_EndCommandBuffer(compute_queue);
+		failed |= zest_GetValidationErrorCount(device) != 1;
+		zest_ResetValidationErrors(device);
+
 		zest_queue queue = zest_imm_BeginCommandBuffer(device, zest_queue_graphics);
 		failed |= !zest_imm_GenerateMipMaps(queue, image);
 		failed |= !zest_imm_EndCommandBuffer(queue);
@@ -4802,6 +4832,11 @@ static int converted_mips_equal(zest_device device, zest_image source, zest_imag
 	return failed;
 }
 
+static zest_image_view d3d12_provided_image_view(zest_context context, zest_resource_node resource) {
+	(void)context;
+	return ((zest_image)resource->user_data)->default_view;
+}
+
 int test_d3d12_image_mip_commands(void) {
 	zest_device device = zest_EndDeviceBuilder(BeginD3D12TestBuilder());
 	if (!device) return 1;
@@ -4840,6 +4875,57 @@ int test_d3d12_image_mip_commands(void) {
 		//Alone in its wave the transfer pass runs on the graphics queue, where a blit between formats draws
 		failed |= run_mip_command_graph(context, "Image Mip Format Draw", source, converted_destination, ZEST_FALSE, 2, zest_queue_graphics);
 		failed |= converted_mips_equal(device, source, converted_destination);
+
+		//Provider-backed resources swap view->image at execution time, so mip commands must read node->view->image instead of the stale node->image snapshot
+		zest_image_handle placeholder_handle = create_two_mip_image(device, zest_format_r8g8b8a8_unorm, zest_image_preset_texture | zest_image_flag_transfer_src);
+		zest_image_handle provided_handle = create_two_mip_image(device, zest_format_r8g8b8a8_unorm, zest_image_preset_texture | zest_image_flag_transfer_src);
+		zest_image placeholder = zest_GetImage(placeholder_handle);
+		zest_image provided = zest_GetImage(provided_handle);
+		failed |= !placeholder || !provided;
+		if (placeholder && provided) {
+			zest_uint marker_pixels[8 * 8];
+			for (zest_uint index = 0; index != 8 * 8; ++index) marker_pixels[index] = 0xFF112233u;
+			failed |= !zest_CopyBitmapToImage(device, marker_pixels, sizeof(marker_pixels), placeholder, 8, 8);
+			if (zest_BeginCommandGraph(context, "Provider Mip Commands")) {
+				d3d12_mip_command_task_t provider_task = {};
+				provider_task.copy_mip = ZEST_TRUE;
+				provider_task.blit_mip_count = 1;
+				zest_resource_node source_node = zest_ImportImageResource("Mip Source", source, 0);
+				zest_resource_node destination_node = zest_ImportImageResource("Mip Destination", placeholder, d3d12_provided_image_view);
+				zest_SetResourceUserData(destination_node, provided);
+				zest_BeginTransferPass("Provider Mip Pass");
+				zest_ConnectInput(source_node);
+				zest_ConnectOutput(destination_node);
+				zest_SetPassTask(d3d12_image_mip_pass, &provider_task);
+				zest_EndPass();
+				zest_frame_graph provider_graph = zest_EndFrameGraph();
+				failed |= provider_graph == NULL || zest_FlushFrameGraphAndWait(provider_graph) != zest_semaphore_status_success || provider_task.run_count != 1;
+			} else {
+				failed = 1;
+			}
+			failed |= mips_equal(device, source, provided);
+			zest_uint placeholder_readback[8 * 8];
+			memset(placeholder_readback, 0, sizeof(placeholder_readback));
+			failed |= !zest_CopyImageToBitmap(device, placeholder, placeholder_readback);
+			failed |= memcmp(placeholder_readback, marker_pixels, sizeof(marker_pixels)) != 0;
+		}
+		if (placeholder_handle.value) zest_FreeImageNow(placeholder_handle);
+		if (provided_handle.value) zest_FreeImageNow(provided_handle);
+
+		//Reading back an image left in a COMPUTE_QUEUE_* layout must use a compute immediate queue instead of a direct list
+		const D3D12_BARRIER_LAYOUT compute_common = D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON;
+		zest_queue to_common = zest_imm_BeginCommandBuffer(device, zest_queue_graphics);
+		failed |= to_common == NULL || !zest__dx_transition_image_layout(to_common, source, zest_image_layout_general, &common_layout, 0, 2, 0, 1);
+		failed |= !zest_imm_EndCommandBuffer(to_common);
+		zest_queue to_compute = zest_imm_BeginCommandBuffer(device, zest_queue_compute);
+		failed |= to_compute == NULL || !zest__dx_transition_image_layout(to_compute, source, zest_image_layout_general, &compute_common, 0, 2, 0, 1);
+		failed |= !zest_imm_EndCommandBuffer(to_compute);
+		zest_uint compute_readback[8 * 8];
+		memset(compute_readback, 0, sizeof(compute_readback));
+		failed |= !zest_CopyImageToBitmap(device, source, compute_readback);
+		failed |= memcmp(compute_readback, pixels, sizeof(pixels)) != 0;
+		failed |= ZEST_DX_BACKEND(image, source)->layout != D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON;
+		failed |= zest_GetValidationErrorCount(device) != 0;
 	}
 	if (source_handle.value) zest_FreeImageNow(source_handle);
 	if (destination_handle.value) zest_FreeImageNow(destination_handle);

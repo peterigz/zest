@@ -668,6 +668,7 @@ typedef struct zest_dx_feature_support_t {
 	zest_bool enhanced_barriers;
 	zest_bool inverted_viewport_height;
 	zest_bool unrestricted_copy_pitch;
+	zest_bool alpha_blend_factor;
 	zest_bool dynamic_depth_bias;
 	zest_bool triangle_fan;
 	zest_bool gpu_upload_heap;
@@ -1333,6 +1334,7 @@ ZEST_PRIVATE zest_bool zest__dx_read_subresource(zest_device device, zest_image 
 ZEST_PRIVATE zest_bool zest__dx_copy_region_is_valid(zest_device device, const D3D12_RESOURCE_DESC1 *description, const zest_buffer_image_copy_t *region);
 ZEST_PRIVATE void zest__dx_prepare_region_copy(ID3D12Device10 *native_device, const D3D12_RESOURCE_DESC1 *description, zest_uint plane_count, zest_uint block_width, zest_uint block_height, const zest_buffer_image_copy_t *region, zest_dx_region_copy_t *copy);
 ZEST_PRIVATE zest_bool zest__dx_copy_region_fits_buffer(zest_device device, const zest_dx_region_copy_t *copy, const zest_buffer_image_copy_t *region, zest_buffer buffer, zest_size src_offset);
+ZEST_PRIVATE zest_image zest__dx_node_image(zest_resource_node node);
 
 //General helpers
 ZEST_PRIVATE zest_bool zest__dx_copy_needs_repack(zest_size row_pitch, zest_size offset, zest_bool unrestricted_copy_pitch);
@@ -2204,7 +2206,7 @@ D3D12_BARRIER_ACCESS zest__dx_barrier_access(zest_access_flags access, zest_bool
 	if (ZEST__FLAGGED(access, zest_access_depth_stencil_attachment_write_bit)) {
 		result |= D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE;
 	} else if (ZEST__FLAGGED(access, zest_access_depth_stencil_attachment_read_bit)) {
-		result |= D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ;
+		result |= layout == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE ? D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE : D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ;
 	}
 	if (ZEST__FLAGGED(access, zest_access_transfer_read_bit)) result |= D3D12_BARRIER_ACCESS_COPY_SOURCE;
 	if (ZEST__FLAGGED(access, zest_access_transfer_write_bit)) result |= D3D12_BARRIER_ACCESS_COPY_DEST;
@@ -2404,8 +2406,8 @@ D3D12_BLEND zest__dx_blend_factor(zest_blend_factor factor, zest_bool alpha) {
 		case zest_blend_factor_one_minus_dst_alpha: return D3D12_BLEND_INV_DEST_ALPHA;
 		case zest_blend_factor_constant_color: return D3D12_BLEND_BLEND_FACTOR;
 		case zest_blend_factor_one_minus_constant_color: return D3D12_BLEND_INV_BLEND_FACTOR;
-		case zest_blend_factor_constant_alpha: return D3D12_BLEND_ALPHA_FACTOR;
-		case zest_blend_factor_one_minus_constant_alpha: return D3D12_BLEND_INV_ALPHA_FACTOR;
+		case zest_blend_factor_constant_alpha: return alpha ? D3D12_BLEND_BLEND_FACTOR : D3D12_BLEND_ALPHA_FACTOR;
+		case zest_blend_factor_one_minus_constant_alpha: return alpha ? D3D12_BLEND_INV_BLEND_FACTOR : D3D12_BLEND_INV_ALPHA_FACTOR;
 		case zest_blend_factor_src_alpha_saturate: return D3D12_BLEND_SRC_ALPHA_SAT;
 		case zest_blend_factor_src1_color: return alpha ? D3D12_BLEND_SRC1_ALPHA : D3D12_BLEND_SRC1_COLOR;
 		case zest_blend_factor_one_minus_src1_color: return alpha ? D3D12_BLEND_INV_SRC1_ALPHA : D3D12_BLEND_INV_SRC1_COLOR;
@@ -2541,7 +2543,6 @@ zest_capability_flags zest__dx_translate_capabilities(const zest_dx_feature_supp
 		zest_capability_nonuniform_storage_buffer_indexing | zest_capability_nonuniform_uniform_buffer_indexing |
 		zest_capability_nonuniform_storage_image_indexing | zest_capability_nonuniform_sampled_image_indexing |
 		zest_capability_anisotropic_filtering | zest_capability_wireframe | zest_capability_image_cube_array |
-		zest_capability_tessellation | zest_capability_geometry_shader |
 		zest_capability_fragment_stores_and_atomics | zest_capability_texture_compression_bc;
 	if (support->int64_shader_ops) {
 		supported |= zest_capability_shader_int64;
@@ -2589,6 +2590,7 @@ void zest__dx_query_feature_support(ID3D12Device *native_device, IDXGIFactory6 *
 	if (ZEST__DX_CHECK_FEATURE(native_device, D3D12_FEATURE_D3D12_OPTIONS13, options13)) {
 		support->unrestricted_copy_pitch = options13.UnrestrictedBufferTextureCopyPitchSupported ? ZEST_TRUE : ZEST_FALSE;
 		support->inverted_viewport_height = options13.InvertedViewportHeightFlipsYSupported ? ZEST_TRUE : ZEST_FALSE;
+		support->alpha_blend_factor = options13.AlphaBlendFactorSupported ? ZEST_TRUE : ZEST_FALSE;
 	}
 
 	D3D12_FEATURE_DATA_D3D12_OPTIONS15 options15 = ZEST__ZERO_INIT(D3D12_FEATURE_DATA_D3D12_OPTIONS15);
@@ -4367,6 +4369,11 @@ zest_bool zest__dx_copy_buffer_to_image(zest_queue queue, zest_buffer buffer, ze
 //Each mip is drawn from the one above it, so the mips sit in different layouts until the last barrier
 zest_bool zest__dx_generate_mipmaps(zest_queue queue, zest_image image) {
 	zest_device device = queue->device;
+	zest_device_queue_type queue_type = zest__dx_queue_type(queue);
+	if (queue_type != zest_queue_graphics) {
+		ZEST_ASSERT_OR_VALIDATE(ZEST_FALSE, device, "zest_imm_GenerateMipmaps needs a graphics queue on the D3D12 backend.", ZEST_FALSE);
+		return ZEST_FALSE;
+	}
 	zest_dx_image_backend_t *backend = ZEST_DX_BACKEND(image, image);
 	zest_dx_queue_backend_t *queue_backend = ZEST_DX_BACKEND(queue, queue);
 	zest_uint mip_count = image->info.mip_levels;
@@ -4375,7 +4382,6 @@ zest_bool zest__dx_generate_mipmaps(zest_queue queue, zest_image image) {
 	if (mip_count > 1 && (!zest__dx_blit_images_are_valid(device, image, image) || !zest__dx_blit_pipeline(device, zest__dx_to_dxgi_format(image->info.format)))) {
 		return ZEST_FALSE;
 	}
-	zest_device_queue_type queue_type = zest__dx_queue_type(queue);
 	zest_access_flags tracked_access, read_access, target_access;
 	zest_pipeline_stage_flags tracked_stage, read_stage, target_stage;
 	zest__dx_layout_access_and_stage(image->layout, queue_type, &tracked_access, &tracked_stage);
@@ -5166,6 +5172,13 @@ zest_bool zest__dx_pipeline_description(zest_device device, zest_pipeline_templa
 		snprintf(out_error, error_size, "The pipeline %s uses zest_topology_triangle_fan, which this D3D12 driver doesn't support. Use a triangle list or strip instead.", name);
 		return ZEST_FALSE;
 	}
+	const zest_color_blend_attachment_t *blend = &pipeline_template->color_blend_attachment;
+	if (!backend->support.alpha_blend_factor &&
+		(blend->src_color_blend_factor == zest_blend_factor_constant_alpha || blend->src_color_blend_factor == zest_blend_factor_one_minus_constant_alpha ||
+		 blend->dst_color_blend_factor == zest_blend_factor_constant_alpha || blend->dst_color_blend_factor == zest_blend_factor_one_minus_constant_alpha)) {
+		snprintf(out_error, error_size, "The pipeline %s uses a constant alpha color blend factor, which this D3D12 driver doesn't support.", name);
+		return ZEST_FALSE;
+	}
 	if (pipeline_template->view_mask && backend->support.view_instancing_tier == D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED) {
 		snprintf(out_error, error_size, "The pipeline %s has a view_mask, but this D3D12 driver doesn't support view instancing.", name);
 		return ZEST_FALSE;
@@ -5268,7 +5281,6 @@ zest_bool zest__dx_pipeline_description(zest_device device, zest_pipeline_templa
 		depth->DepthWriteMask = depth_stencil->depth_write_enable ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
 	}
 
-	const zest_color_blend_attachment_t *blend = &pipeline_template->color_blend_attachment;
 	D3D12_RENDER_TARGET_BLEND_DESC *target_blend = &out_description->BlendState.RenderTarget[0];
 	target_blend->BlendEnable = blend->blend_enable ? TRUE : FALSE;
 	target_blend->SrcBlend = zest__dx_blend_factor(blend->src_color_blend_factor, ZEST_FALSE);
@@ -6741,6 +6753,11 @@ zest_bool zest__dx_transition_image_layout(zest_queue queue, zest_image image, z
 	zest_pipeline_stage_flags stage_after = 0;
 	zest__dx_layout_access_and_stage(image->layout, queue_type, &access_before, &stage_before);
 	zest__dx_layout_access_and_stage(new_layout, queue_type, &access_after, &stage_after);
+	//An image without ALLOW_UNORDERED_ACCESS can sit in a queue's common layout for general reads, where D3D12 rejects UNORDERED_ACCESS (1332)
+	if (!(backend->resource_flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+		access_before &= ~zest_access_shader_write_bit;
+		access_after &= ~zest_access_shader_write_bit;
+	}
 
 	D3D12_BARRIER_LAYOUT layout_after = exact_layout_after ? *exact_layout_after : zest__dx_barrier_layout(new_layout, access_after, queue_type);
 	D3D12_TEXTURE_BARRIER barrier = zest__dx_image_barrier(image, layout_after, access_before, access_after, stage_before, stage_after, base_mip_index, mip_levels, base_array_index, layer_count);
@@ -7061,14 +7078,15 @@ zest_bool zest__dx_read_subresource(zest_device device, zest_image image, zest_u
 	}
 	footprint.Offset = zloc__align_size_up(readback_buffer->memory_offset, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
 
-	zest_queue queue = zest_imm_BeginCommandBuffer(device, zest_queue_graphics);
+	//Restored exactly, as an image uploaded on the copy queue or read on compute sits in a D3D12 layout the zest layout doesn't map back to
+	zest_image_layout original_layout = image->layout;
+	D3D12_BARRIER_LAYOUT original_backend_layout = ZEST_DX_BACKEND(image, image)->layout;
+	zest_device_queue_type queue_type = zest__dx_layout_fits_queue(original_backend_layout, zest_queue_graphics) ? zest_queue_graphics : zest_queue_compute;
+	zest_queue queue = zest_imm_BeginCommandBuffer(device, queue_type);
 	if (!queue) {
 		zest_FreeBufferNow(readback_buffer);
 		return ZEST_FALSE;
 	}
-	//Restored exactly, as an image uploaded on the copy queue sits in a D3D12 layout the zest layout doesn't map back to
-	zest_image_layout original_layout = image->layout;
-	D3D12_BARRIER_LAYOUT original_backend_layout = ZEST_DX_BACKEND(image, image)->layout;
 	zest__dx_transition_image_layout(queue, image, zest_image_layout_transfer_src_optimal, NULL, mip, 1, layer, 1);
 	D3D12_TEXTURE_COPY_LOCATION source = ZEST__ZERO_INIT(D3D12_TEXTURE_COPY_LOCATION);
 	source.pResource = texture;
@@ -7401,7 +7419,7 @@ void zest__dx_send_frame_graph_barriers(const zest_command_list command_list, ze
 		zest_pipeline_stage_flags dst_stage = crossing_release ? 0 : record->dst_stage;
 		D3D12_BARRIER_LAYOUT layout_after = crossing_release ? D3D12_BARRIER_LAYOUT_COMMON : zest__dx_barrier_layout(record->new_layout, dst_access, backend->queue_type);
 		image_barriers[index] = zest__dx_subresource_barrier(image, layout_before, layout_after, src_access, dst_access, src_stage, dst_stage,
-			0, resource->image.info.mip_levels, 0, resource->image.info.layer_count);
+			0, image->info.mip_levels, 0, image->info.layer_count);
 	}
 	for (zest_uint index = 0; index != image_count; ++index) {
 		if (!image_barriers[index].pResource) continue;
@@ -7536,6 +7554,7 @@ zest_bool zest__dx_submit_frame_graph_batch(zest_frame_graph frame_graph, zest_e
 	//A list that failed to close can't be reset, so it's released and the next set_next_command_buffer creates a new one
 	if (FAILED(command_list_backend->close_result)) {
 		zest__dx_flag_device_lost(context, command_list_backend->close_result);
+		ZEST_DX_RELEASE(ZEST_DX_BACKEND(context_queue, context_queue)->command_list9);
 		ZEST_DX_RELEASE(ZEST_DX_BACKEND(context_queue, context_queue)->command_list);
 		command_list_backend->command_list = NULL;
 		return ZEST_FALSE;
@@ -7805,9 +7824,13 @@ void zest__dx_clip(const zest_command_list command_list, float x, float y, float
 	ZEST_DX_CALL(native_list, RSSetScissorRects, 1, &scissor);
 }
 
+zest_image zest__dx_node_image(zest_resource_node node) {
+	return node->view && node->view->image ? node->view->image : &node->image;
+}
+
 //Moves one mip of layer 0 between the layout the frame graph left it in, with the access and stages its pass declared, and a command's
 D3D12_TEXTURE_BARRIER zest__dx_node_mip_barrier(zest_resource_node node, zest_uint mip, D3D12_BARRIER_LAYOUT command_layout, zest_access_flags command_access, zest_pipeline_stage_flags command_stage, zest_bool to_command) {
-	zest_image image = &node->image;
+	zest_image image = zest__dx_node_image(node);
 	zest_resource_usage_t *usage = &node->journey[node->current_state_index].usage;
 	D3D12_BARRIER_LAYOUT tracked_layout = ZEST_DX_BACKEND(image, image)->layout;
 	//An UNDEFINED layout only pairs with no access and no sync
@@ -7827,6 +7850,8 @@ void zest__dx_record_mip_copy(const zest_command_list command_list, zest_resourc
 		zest__dx_report_unavailable(command_list->context->device, "Mip copies can't be recorded inside a render pass on the D3D12 backend. Copy in a transfer pass.");
 		return;
 	}
+	zest_image source_image = zest__dx_node_image(src);
+	zest_image destination_image = zest__dx_node_image(dst);
 	D3D12_BARRIER_LAYOUT source_layout = zest__dx_barrier_layout(zest_image_layout_transfer_src_optimal, zest_access_transfer_read_bit, backend->queue_type);
 	D3D12_BARRIER_LAYOUT destination_layout = zest__dx_barrier_layout(zest_image_layout_transfer_dst_optimal, zest_access_transfer_write_bit, backend->queue_type);
 	D3D12_TEXTURE_BARRIER barriers[2];
@@ -7834,11 +7859,11 @@ void zest__dx_record_mip_copy(const zest_command_list command_list, zest_resourc
 	barriers[1] = zest__dx_node_mip_barrier(dst, mip, destination_layout, zest_access_transfer_write_bit, zest_pipeline_stage_transfer_bit, ZEST_TRUE);
 	zest__dx_send_changing_barriers(backend->command_list, barriers, 2);
 	D3D12_TEXTURE_COPY_LOCATION source = ZEST__ZERO_INIT(D3D12_TEXTURE_COPY_LOCATION);
-	source.pResource = ZEST_DX_BACKEND(image, &src->image)->resource;
+	source.pResource = ZEST_DX_BACKEND(image, source_image)->resource;
 	source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 	source.SubresourceIndex = mip;
 	D3D12_TEXTURE_COPY_LOCATION destination = ZEST__ZERO_INIT(D3D12_TEXTURE_COPY_LOCATION);
-	destination.pResource = ZEST_DX_BACKEND(image, &dst->image)->resource;
+	destination.pResource = ZEST_DX_BACKEND(image, destination_image)->resource;
 	destination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 	destination.SubresourceIndex = mip;
 	ZEST_DX_CALL(backend->command_list, CopyTextureRegion, &destination, 0, 0, 0, &source, NULL);
@@ -7849,8 +7874,8 @@ void zest__dx_record_mip_copy(const zest_command_list command_list, zest_resourc
 
 //read_by_stages isn't used, as the return barriers go back to the pass's declared stages, which are the ones its queue can sync
 void zest__dx_blit_image_mip(const zest_command_list command_list, zest_resource_node src, zest_resource_node dst, zest_uint mip_to_blit, zest_supported_shader_stages read_by_stages) {
-	zest_image source = &src->image;
-	zest_image destination = &dst->image;
+	zest_image source = zest__dx_node_image(src);
+	zest_image destination = zest__dx_node_image(dst);
 	//Vulkan's version is a nearest filtered blit between mips of the same size, which is a copy when the formats match
 	if (ZEST_DX_BACKEND(image, source)->resource_format == ZEST_DX_BACKEND(image, destination)->resource_format) {
 		zest__dx_record_mip_copy(command_list, src, dst, mip_to_blit);
@@ -7891,7 +7916,9 @@ void zest__dx_blit_image_mip(const zest_command_list command_list, zest_resource
 }
 
 void zest__dx_copy_image_mip(const zest_command_list command_list, zest_resource_node src, zest_resource_node dst, zest_uint mip_to_copy, zest_supported_shader_stages read_by_stages) {
-	if (zest__dx_typeless_format(ZEST_DX_BACKEND(image, &src->image)->resource_format) != zest__dx_typeless_format(ZEST_DX_BACKEND(image, &dst->image)->resource_format)) {
+	zest_image source = zest__dx_node_image(src);
+	zest_image destination = zest__dx_node_image(dst);
+	if (zest__dx_typeless_format(ZEST_DX_BACKEND(image, source)->resource_format) != zest__dx_typeless_format(ZEST_DX_BACKEND(image, destination)->resource_format)) {
 		zest__dx_report_unavailable(command_list->context->device, "zest_cmd_CopyImageMip needs both formats in the same typeless family on D3D12. Use zest_cmd_BlitImageMip to convert between formats.");
 		return;
 	}
@@ -7900,7 +7927,7 @@ void zest__dx_copy_image_mip(const zest_command_list command_list, zest_resource
 
 //Orders the pass's own compute writes to one mip before the dispatches after it, across every layer, in the layout the frame graph left it in
 void zest__dx_insert_compute_image_barrier(const zest_command_list command_list, zest_resource_node resource, zest_uint base_mip) {
-	zest_image image = &resource->image;
+	zest_image image = zest__dx_node_image(resource);
 	D3D12_BARRIER_LAYOUT layout = ZEST_DX_BACKEND(image, image)->layout;
 	if (layout != D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS && layout != D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON && layout != D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON) {
 		char message[256];
@@ -8588,8 +8615,9 @@ void zest__dx_set_buffer_pool_name(zest_device device, zest_device_memory_pool p
 
 // -- Debug_functions
 void *zest__dx_get_resource_ptr(zest_resource_node resource) {
-	if (ZEST__FLAGGED(resource->type, zest_resource_type_is_image) && resource->image.backend) {
-		return (void *)ZEST_DX_BACKEND(image, &resource->image)->resource;
+	if (ZEST__FLAGGED(resource->type, zest_resource_type_is_image)) {
+		zest_image image = zest__dx_node_image(resource);
+		if (image && image->backend) return (void *)ZEST_DX_BACKEND(image, image)->resource;
 	} else if (resource->storage_buffer) {
 		return (void *)ZEST_DX_BACKEND(device_memory_pool, resource->storage_buffer->memory_pool)->buffer;
 	}

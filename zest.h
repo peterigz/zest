@@ -17649,6 +17649,10 @@ zest_bool zest__execute_frame_graph(zest_context context, zest_frame_graph frame
 			resource->storage_buffer = resource->buffer_provider(context, resource);
 		} else if (resource->image_provider) {
             resource->view = resource->image_provider(context, resource);
+			if (resource->type != zest_resource_type_swap_chain_image && resource->view && resource->view->image) {
+				resource->linked_layout = &resource->view->image->layout;
+				resource->image_layout = resource->view->image->layout;
+			}
 		}
 	}
 
@@ -20404,14 +20408,43 @@ void zest_GetFormatPixelData(zest_format format, int *channels, int *bytes_per_p
 		case zest_format_undefined:
 		case zest_format_r8_unorm:
 		case zest_format_r8_snorm:
+		case zest_format_r8_uscaled:
+		case zest_format_r8_sscaled:
+		case zest_format_r8_uint:
+		case zest_format_r8_sint:
 		case zest_format_r8_srgb: {
 			*channels = 1;
 			*bytes_per_pixel = 1;
 			*bytes_per_block = 1;
 			break;
 		}
+		case zest_format_r4g4_unorm_pack8: {
+			*channels = 2;
+			*bytes_per_pixel = 1;
+			*bytes_per_block = 1;
+			break;
+		}
+		case zest_format_r5g6b5_unorm_pack16:
+		case zest_format_b5g6r5_unorm_pack16: {
+			*channels = 3;
+			*bytes_per_pixel = 2;
+			*bytes_per_block = 2;
+			break;
+		}
+		case zest_format_r4g4b4a4_unorm_pack16:
+		case zest_format_b4g4r4a4_unorm_pack16:
+		case zest_format_r5g5b5a1_unorm_pack16:
+		case zest_format_b5g5r5a1_unorm_pack16:
+		case zest_format_a1r5g5b5_unorm_pack16: {
+			*channels = 4;
+			*bytes_per_pixel = 2;
+			*bytes_per_block = 2;
+			break;
+		}
 		case zest_format_r8g8_unorm:
 		case zest_format_r8g8_snorm:
+		case zest_format_r8g8_uscaled:
+		case zest_format_r8g8_sscaled:
 		case zest_format_r8g8_uint:
 		case zest_format_r8g8_sint:
 		case zest_format_r8g8_srgb: {
@@ -20422,11 +20455,15 @@ void zest_GetFormatPixelData(zest_format format, int *channels, int *bytes_per_p
 		}
 		case zest_format_r8g8b8_unorm:
 		case zest_format_r8g8b8_snorm:
+		case zest_format_r8g8b8_uscaled:
+		case zest_format_r8g8b8_sscaled:
 		case zest_format_r8g8b8_uint:
 		case zest_format_r8g8b8_sint:
 		case zest_format_r8g8b8_srgb:
 		case zest_format_b8g8r8_unorm:
 		case zest_format_b8g8r8_snorm:
+		case zest_format_b8g8r8_uscaled:
+		case zest_format_b8g8r8_sscaled:
 		case zest_format_b8g8r8_uint:
 		case zest_format_b8g8r8_sint:
 		case zest_format_b8g8r8_srgb: {
@@ -20435,21 +20472,55 @@ void zest_GetFormatPixelData(zest_format format, int *channels, int *bytes_per_p
 			*bytes_per_block = 3;
 			break;
 		}
+		case zest_format_b10g11r11_ufloat_pack32:
+		case zest_format_e5b9g9r9_ufloat_pack32: {
+			*channels = 3;
+			*bytes_per_pixel = 4;
+			*bytes_per_block = 4;
+			break;
+		}
 		case zest_format_r8g8b8a8_unorm:
 		case zest_format_r8g8b8a8_snorm:
+		case zest_format_r8g8b8a8_uscaled:
+		case zest_format_r8g8b8a8_sscaled:
 		case zest_format_r8g8b8a8_uint:
 		case zest_format_r8g8b8a8_sint:
 		case zest_format_r8g8b8a8_srgb:
 		case zest_format_b8g8r8a8_unorm:
 		case zest_format_b8g8r8a8_snorm:
+		case zest_format_b8g8r8a8_uscaled:
+		case zest_format_b8g8r8a8_sscaled:
 		case zest_format_b8g8r8a8_uint:
 		case zest_format_b8g8r8a8_sint:
-		case zest_format_b8g8r8a8_srgb: {
+		case zest_format_b8g8r8a8_srgb:
+		case zest_format_a8b8g8r8_unorm_pack32:
+		case zest_format_a8b8g8r8_snorm_pack32:
+		case zest_format_a8b8g8r8_uscaled_pack32:
+		case zest_format_a8b8g8r8_sscaled_pack32:
+		case zest_format_a8b8g8r8_uint_pack32:
+		case zest_format_a8b8g8r8_sint_pack32:
+		case zest_format_a8b8g8r8_srgb_pack32:
+		case zest_format_a2r10g10b10_unorm_pack32:
+		case zest_format_a2r10g10b10_snorm_pack32:
+		case zest_format_a2r10g10b10_uscaled_pack32:
+		case zest_format_a2r10g10b10_sscaled_pack32:
+		case zest_format_a2r10g10b10_uint_pack32:
+		case zest_format_a2r10g10b10_sint_pack32:
+		case zest_format_a2b10g10r10_unorm_pack32:
+		case zest_format_a2b10g10r10_snorm_pack32:
+		case zest_format_a2b10g10r10_uscaled_pack32:
+		case zest_format_a2b10g10r10_sscaled_pack32:
+		case zest_format_a2b10g10r10_uint_pack32:
+		case zest_format_a2b10g10r10_sint_pack32: {
 			*channels = 4;
 			*bytes_per_pixel = 4;
 			*bytes_per_block = 4;
 			break;
 		}
+		case zest_format_r16_unorm:
+		case zest_format_r16_snorm:
+		case zest_format_r16_uscaled:
+		case zest_format_r16_sscaled:
 		case zest_format_r16_sfloat:
 		case zest_format_r16_uint:
 		case zest_format_r16_sint: {
@@ -20458,6 +20529,10 @@ void zest_GetFormatPixelData(zest_format format, int *channels, int *bytes_per_p
 			*bytes_per_block = 2;
 			break;
 		}
+		case zest_format_r16g16_unorm:
+		case zest_format_r16g16_snorm:
+		case zest_format_r16g16_uscaled:
+		case zest_format_r16g16_sscaled:
 		case zest_format_r16g16_sfloat:
 		case zest_format_r16g16_uint:
 		case zest_format_r16g16_sint: {
@@ -20466,6 +20541,10 @@ void zest_GetFormatPixelData(zest_format format, int *channels, int *bytes_per_p
 			*bytes_per_block = 4;
 			break;
 		}
+		case zest_format_r16g16b16_unorm:
+		case zest_format_r16g16b16_snorm:
+		case zest_format_r16g16b16_uscaled:
+		case zest_format_r16g16b16_sscaled:
 		case zest_format_r16g16b16_sfloat:
 		case zest_format_r16g16b16_uint:
 		case zest_format_r16g16b16_sint: {
@@ -20474,6 +20553,10 @@ void zest_GetFormatPixelData(zest_format format, int *channels, int *bytes_per_p
 			*bytes_per_block = 6;
 			break;
 		}
+		case zest_format_r16g16b16a16_unorm:
+		case zest_format_r16g16b16a16_snorm:
+		case zest_format_r16g16b16a16_uscaled:
+		case zest_format_r16g16b16a16_sscaled:
 		case zest_format_r16g16b16a16_sfloat:
 		case zest_format_r16g16b16a16_uint:
 		case zest_format_r16g16b16a16_sint: {
