@@ -46,7 +46,7 @@ zest_layer_handle layer = zest_CreateInstanceMeshLayer(
 ## Loading Meshes
 
 ```cpp
-// Load GLTF using the loader in zest_utilities.h (requires ZEST_ALL_UTILITIES_IMPLEMENTATION)
+// Load GLTF using the loader in zest_utilities.h (from zest-examples, requires ZEST_ALL_UTILITIES_IMPLEMENTATION)
 zest_mesh mesh = LoadGLTFScene(context, "model.gltf", 1.0f);
 
 // Add to layer

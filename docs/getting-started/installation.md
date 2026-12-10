@@ -1,13 +1,15 @@
 # Installation
 
-This guide covers building Zest from source and running the examples.
+This guide covers integrating Zest into your project and building the library and test suite from source.
+
+For a ready-to-build blank project (Zest + Dear ImGui + SDL2, with CMake, `.bat`, and `.sh` builds), start from **[zest-template](https://github.com/peterigz/zest-template)**. Full example applications and assets live in **[zest-examples](https://github.com/peterigz/zest-examples)**.
 
 ## Prerequisites
 
 - **Vulkan SDK** - Only for the Vulkan backend, which Zest builds whenever CMake finds the SDK. D3D12 on Windows needs nothing more, Metal on macOS needs the SDK or `brew install shaderc spirv-cross`, and on Linux your distribution's packages will do. Download from [LunarG](https://vulkan.lunarg.com/)
-- **CMake 3.24+** - Build system (if you want to create projects for the examples). The Vulkan backend needs 3.24, the first version whose FindVulkan has the shaderc component
-- **C++17 compiler (for the examples, C11 for the library only)** - MSVC 2019+, GCC 9+, or Clang 10+
-- **SDL2** - For the examples, although your own app can use anything else (including GLFW). It comes from the Vulkan SDK or a package manager, and on Windows the configure downloads it when it can't find one
+- **CMake 3.24+** - Build system (when using Vulkan, as 3.24 is the first version whose FindVulkan has the shaderc component; 3.14+ for D3D12 only, Metal only, or `ZEST_ENABLE_SHADERC=OFF`)
+- **C11 compiler (for the library), C++17 (for the test suite)** - MSVC 2019+, GCC 9+, or Clang 10+
+- **SDL2** - Only needed for the test suite (`ZEST_BUILD_TESTS=ON`, default when building Zest standalone). Not required when adding Zest via `add_subdirectory`. It comes from the Vulkan SDK or a package manager, and on Windows the configure downloads it when it can't find one
 
 ### Linux-Specific Prerequisites
 
@@ -40,12 +42,11 @@ On Linux, you'll need to install the following packages:
 ## Clone the Repository
 
 ```bash
-git clone --recursive https://github.com/peterigz/zest.git
+git clone https://github.com/peterigz/zest.git
 cd zest
 ```
 
-!!! note "Submodules"
-    The `--recursive` flag is important - Zest uses submodules for ImGui, FreeType and other dependencies used by the examples.
+Zest has no submodules. To build the full example applications and assets, clone [zest-examples](https://github.com/peterigz/zest-examples) with `--recursive`.
 
 ## Build with CMake
 
@@ -53,37 +54,15 @@ cd zest
 
     ```bash
     cmake -B build -G "Visual Studio 17 2022"
-    cmake --build build --config Release
+    cmake --build build --config Debug
     ```
 
 === "Linux/macOS"
 
     ```bash
     cmake -B build
-    cmake --build build --config Release
+    cmake --build build
     ```
-
-## Run the Examples
-
-After building, you'll find the executables in the build directory:
-
-=== "Windows"
-
-    ```bash
-    build\examples\SDL2\Release\zest-minimal-template.exe
-    build\examples\SDL2\Release\zest-imgui-template.exe
-    ```
-
-=== "Linux/macOS"
-
-    ```bash
-    ./build/examples/SDL2/zest-minimal-template
-    ./build/examples/SDL2/zest-imgui-template
-    ./build/examples/SDL2/zest-vaders
-    ```
-
-!!! tip "Working Directory"
-    Run examples from the repository root directory so they can find the `examples/assets/` folder.
 
 ## The Vulkan Backend
 
@@ -236,41 +215,53 @@ The module also sets `ZEST_SLANG_ENABLED_GENEX`, `SLANG_INCLUDE_DIR`, `SLANG_LIB
 
 ## Run the Test Suite
 
-The tests read frame graph records that only exist without `NDEBUG`, so on Windows build them in Debug:
+The tests read frame graph records that only exist without `NDEBUG`, so on Windows build them in Debug. Run `zest-tests` from the repository root so relative shader paths under `tests/shaders/` resolve:
 
 === "Windows"
 
     ```bash
     cmake --build build --config Debug --target zest-tests
-    build\examples\SDL2\Debug\zest-tests.exe
+    build\tests\Debug\zest-tests.exe --platform all
     ```
 
 === "Linux/macOS"
 
     ```bash
-    ./build/examples/SDL2/zest-tests
+    ./build/tests/zest-tests --platform all
     ```
 
-The shared suite has 140 tests on Vulkan, covering frame graph compilation, memory management, pipeline states, image
-formats, compute and device resets. 7 of them need Slang (`-DZEST_ENABLE_SLANG=ON`). D3D12 and Metal run all but the 4
-Vulkan-only ones, then their own backend tests.
+The shared suite has 144 tests on Vulkan (dynamic rendering and legacy render pass), covering frame graph compilation, memory management, pipeline states, image formats, compute and device resets. 7 of them need Slang (`-DZEST_ENABLE_SLANG=ON`). D3D12 and Metal run all but the 5 Vulkan-only ones, then their own backend lists (104 on D3D12, 59 on Metal).
 
 ## Using Zest in Your Project
 
-### Option 1: Copy Headers
+### Option 1: Start from zest-template
+
+Use the **[zest-template](https://github.com/peterigz/zest-template)** GitHub template repository for a blank SDL2 + Dear ImGui + Zest project with CMake, `build.bat`, and `build.sh`.
+
+### Option 2: Copy Headers
 
 Copy these files to your project:
 
 - `zest.h` - Main API header
-- `zest_vulkan.h` - Vulkan implementation
-- `zest_utilities.h` (optional) - image loading, mesh primitives, basic gltf loading, fonts
+- `zest_vulkan.h`, `zest_dx12.h`, or `zest_metal.h` - Platform layer(s)
 
-### Option 2: Add as Subdirectory
+### Option 3: Add as Submodule / Subdirectory
 
 ```cmake
-add_subdirectory(path/to/zest)
+add_subdirectory(submodules/zest)
 target_link_libraries(your_app zest-interface)
 ```
+
+When added via `add_subdirectory`, `ZEST_BUILD_TESTS` defaults to `OFF`, so Zest does not search for or download SDL2. Call `zest_copy_d3d12_runtime(your_app)` on Windows and `zest_metal_implementation_source(your_app <impl_file>)` on macOS.
+
+### Optional Implementations
+
+The files in `implementations/` are optional integrations; bring their third-party libraries yourself when using them:
+
+- **`implementations/impl_imgui.{h,cpp}`** — Requires [Dear ImGui](https://github.com/ocornut/imgui) (`docking` branch, v1.92+) on your include path and `#define ImDrawIdx unsigned int` in your `imconfig.h` (Zest binds 32-bit index buffers).
+- **`implementations/impl_slang.hpp`** — Requires the [Slang](https://shader-slang.com/) headers and runtime libraries (Vulkan SDK or Homebrew), enabled with `-DZEST_ENABLE_SLANG=ON`.
+
+Optional example utilities (`zest_utilities.h`, `impl_timelinefx.{h,c}`) live in [zest-examples](https://github.com/peterigz/zest-examples).
 
 ### Implementation Defines
 
@@ -299,14 +290,6 @@ zest_window_data_t window_data = zest_implsdl2_CreateWindow(50, 50, 1280, 768, 0
 zest_device device = zest_implsdl2_CreateVulkanDevice(&window_data, true);  // true = enable validation
 ```
 
-### Missing Submodules
-
-If you cloned without `--recursive`:
-
-```bash
-git submodule update --init --recursive
-```
-
 ### GPU Not Supported
 
 Zest requires Vulkan 1.2+ with bindless descriptor support. Most discrete GPUs from 2016+ are supported. Some integrated GPUs may not have full bindless support.
@@ -317,12 +300,12 @@ If the configure stops because it can't find shaderc, or reports Vulkan as not f
 
 ### SDL2 Not Found
 
-If CMake reports SDL2 not found, the examples are skipped. To get them:
+If CMake reports SDL2 not found, `zest-tests` is skipped (the library and C/Objective-C compile checks still build). To get SDL2:
 
 1. On Linux, install the SDL2 development package (see Linux-Specific Prerequisites above). On macOS, `brew install sdl2`.
 2. On Windows, the configure downloads SDL2 2.32.10's VC package when it can't find SDL2, and a warning above says why
    that failed. Set `SDL2_DIR` to another SDL2 install, or set `ZEST_SDL2_VERSION` and `ZEST_SDL2_SHA256` for another
-   version. The examples copy the downloaded `SDL2.dll` next to themselves.
+   version. `zest_copy_sdl2_runtime` copies the downloaded `SDL2.dll` next to the target.
 3. If using the Vulkan SDK's SDL2, ensure `VULKAN_SDK` is set before running CMake
 
 ### Linux: Slang Library Not Found

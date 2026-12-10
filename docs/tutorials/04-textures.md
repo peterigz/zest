@@ -32,6 +32,8 @@ stbi_image_free(pixels);
 
 ## Loading KTX
 
+Using the optional `zest_utilities.h` from [zest-examples](https://github.com/peterigz/zest-examples):
+
 ```cpp
 #include <zest_utilities.h>
 

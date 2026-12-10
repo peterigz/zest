@@ -224,7 +224,7 @@ zest_image_handle depth = zest_CreateImage(device, &info);
 
 ## Loading KTX Textures
 
-Using the optional zest_utilities.h:
+Using the optional `zest_utilities.h` from [zest-examples](https://github.com/peterigz/zest-examples):
 
 ```cpp
 #include <zest_utilities.h>

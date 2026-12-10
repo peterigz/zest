@@ -132,10 +132,15 @@ elseif(_zest_slang_report)
     message(STATUS "Slang support disabled.")
 endif()
 
+set_property(GLOBAL PROPERTY ZEST_SLANG_ENABLED_GENEX_PROP "${ZEST_SLANG_ENABLED_GENEX}")
+set_property(GLOBAL PROPERTY ZEST_SLANG_RUNTIME_FILES_PROP "${ZEST_SLANG_RUNTIME_FILES}")
+
 if(NOT _zest_slang_included)
     # Copy the Slang runtime libraries next to a target after it builds, in the configurations Slang is enabled for
     function(zest_copy_slang_runtime TARGET_NAME)
-        if(NOT ZEST_ENABLE_SLANG OR NOT ZEST_SLANG_RUNTIME_FILES)
+        get_property(_zest_slang_runtime_files GLOBAL PROPERTY ZEST_SLANG_RUNTIME_FILES_PROP)
+        get_property(_zest_slang_enabled_genex GLOBAL PROPERTY ZEST_SLANG_ENABLED_GENEX_PROP)
+        if(NOT ZEST_ENABLE_SLANG OR NOT _zest_slang_runtime_files)
             return()
         endif()
         get_target_property(_zest_target_type ${TARGET_NAME} TYPE)
@@ -149,7 +154,7 @@ if(NOT _zest_slang_included)
         endif()
         set_target_properties(${TARGET_NAME} PROPERTIES ZEST_SLANG_RUNTIME_COPIED TRUE)
         add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E $<IF:${ZEST_SLANG_ENABLED_GENEX},copy_if_different,echo> "$<${ZEST_SLANG_ENABLED_GENEX}:${ZEST_SLANG_RUNTIME_FILES}>" "$<${ZEST_SLANG_ENABLED_GENEX}:$<TARGET_FILE_DIR:${TARGET_NAME}>>"
+            COMMAND ${CMAKE_COMMAND} -E $<IF:${_zest_slang_enabled_genex},copy_if_different,echo> "$<${_zest_slang_enabled_genex}:${_zest_slang_runtime_files}>" "$<${_zest_slang_enabled_genex}:$<TARGET_FILE_DIR:${TARGET_NAME}>>"
             COMMAND_EXPAND_LISTS
             VERBATIM
         )

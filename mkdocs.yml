@@ -47,7 +47,7 @@ markdown_extensions:
       pygments_lang_class: true
   - pymdownx.inlinehilite
   - pymdownx.snippets:
-      base_path: ['.', 'examples/GLFW']
+      base_path: ['.']
   - pymdownx.superfences:
       custom_fences:
         - name: mermaid

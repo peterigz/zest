@@ -401,14 +401,10 @@ FodyWeavers.xsd
 libs/*
 .DS_Store
 zest.app
-examples/zest-imgui-template/imgui.ini
-examples/zest-imgui-template/imgui.ini
 *.lib
 *.lib
-examples/zest-msdf-font-maker/msdfatlas/
 build-test/
 imgui.ini
-examples/assets/vaders/vadereffects.tfx_r
 *.tfx_r
 test.png
 zest_log.txt
@@ -418,9 +414,7 @@ dxil/
 /.vscode
 /.gemini
 gemini.md
-/examples/GLFW/build
 /.claude
-/examples/SDL2/build
 CLAUDE.md
 nul
 

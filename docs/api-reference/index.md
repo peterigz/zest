@@ -214,11 +214,12 @@ The API is defined across these header files:
 | `zest_vulkan.h` | Vulkan platform layer |
 | `zest_dx12.h` | D3D12 platform layer (Windows) |
 | `zest_metal.h` | Metal platform layer (macOS), compiled as Objective-C or Objective-C++ |
-| `zest_utilities.h` | Optional helpers - image loading (stb, ktx), font loading with msdf generator, model loading with gltf |
+
+Optional example helpers (`zest_utilities.h` — stb/KTX image loading, MSDF fonts, GLTF loading) live in [zest-examples](https://github.com/peterigz/zest-examples).
 
 ### Include Pattern
 
-Copy zest.h and the platform layers you want to support (zest_vulkan.h, zest_dx12.h, zest_metal.h), and if you want to use it zest_utilities.h into your project include folder.
+Copy `zest.h` and the platform layers you want to support (`zest_vulkan.h`, `zest_dx12.h`, `zest_metal.h`) into your project include folder, or add Zest as a submodule.
 
 ```cpp
 // In exactly ONE .cpp file:

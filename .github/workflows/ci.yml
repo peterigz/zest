@@ -57,8 +57,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
       # Vulkan SDK installation
       #The debug component has shaderc_combinedd.lib, which a Debug build links. Uncached, as the action's cache key leaves out the components.
@@ -90,4 +88,4 @@ jobs:
         run: cmake -B build -G "${{ matrix.generator }}" ${{ matrix.cmake_args }}
 
       - name: Build
-        run: cmake --build build --config ${{ matrix.config || 'Release' }}
+        run: cmake --build build --config ${{ matrix.config || 'Release' }} --parallel

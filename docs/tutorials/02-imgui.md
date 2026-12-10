@@ -2,7 +2,7 @@
 
 This tutorial shows how to integrate Dear ImGui with Zest for immediate-mode UI rendering.
 
-**Example:** `examples/SDL2/zest-imgui-template`
+**Example:** `examples/SDL2/zest-imgui-template` in [zest-examples](https://github.com/peterigz/zest-examples), or the minimal starter in [zest-template](https://github.com/peterigz/zest-template).
 
 ## What You'll Learn
 
@@ -14,7 +14,7 @@ This tutorial shows how to integrate Dear ImGui with Zest for immediate-mode UI 
 ## Prerequisites
 
 - Completed [Tutorial 1](01-minimal-template.md)
-- ImGui submodule (included with Zest)
+- [Dear ImGui](https://github.com/ocornut/imgui) (`docking` branch, v1.92+) added to your project, with `#define ImDrawIdx unsigned int` in your `imconfig.h` (Zest binds 32-bit index buffers)
 
 ## Additional Includes
 

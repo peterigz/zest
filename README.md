@@ -59,7 +59,9 @@ Supported windowing libraries in the API (But it's easy to add anything else you
 
 ### Integration
 
-Add `zest.h` and your chosen backend: `zest_vulkan.h`, `zest_dx12.h` or `zest_metal.h` to your project. In **exactly one** source file, define the implementation macros before including:
+Start a new project quickly with the [zest-template](https://github.com/peterigz/zest-template) starter repository (SDL2 + Dear ImGui, with CMake, `.bat`, and `.sh` builds), or add `Zest` as a submodule / drop `zest.h` and your chosen backend (`zest_vulkan.h`, `zest_dx12.h`, or `zest_metal.h`) directly into your project.
+
+In **exactly one** source file, define the implementation macros before including:
 
 ```cpp
 #define ZEST_IMPLEMENTATION
@@ -67,19 +69,23 @@ Add `zest.h` and your chosen backend: `zest_vulkan.h`, `zest_dx12.h` or `zest_me
 #include <zest.h>
 ```
 
-Optionally include `zest_utilities.h` for helpers like image loading, font rendering, and GLFW/SDL2 window setup. This file is there to support the examples but also serves as an example of how to use the API in various ways.
+### Companion Repositories
 
-### Building the Examples
+- **[zest-template](https://github.com/peterigz/zest-template)** — Ready-to-start blank project template (Zest + Dear ImGui + SDL2, with CMake, `build.bat`, and `build.sh`)
+- **[zest-examples](https://github.com/peterigz/zest-examples)** — Full example projects (PBR, shadow maps, compute, particles, ImGui, fonts), assets, and optional utilities (`zest_utilities.h`, `impl_timelinefx`)
+
+### Building the Library and Tests
 
 ```bash
 # Configure
 cmake -B build
 
-# Build
-cmake --build build --config Release
+# Build (tests require Debug on Windows)
+cmake --build build --config Debug
 
-# Run the minimal example
-./build/examples/SDL2/Release/zest-minimal-template
+# Run tests from the repository root
+./build/tests/Debug/zest-tests --platform all   # Windows
+./build/tests/zest-tests --platform all         # Linux / macOS
 ```
 
 Optional CMake flags:
@@ -208,42 +214,32 @@ void RecordComputeSprites(zest_command_list command_list, void *user_data) {
 ## Project Structure
 
 ```
-zest.h                  Main API 
-zest_vulkan.h           Vulkan backend 
-zest_dx12.h           	Direct X 12 backend
-zest_metal.h          	Metal backend
-zest_utilities.h        Optional helpers to support the examples. (image loading, fonts, GLFW/SDL2)
+zest.h                  Main API
+zest_vulkan.h           Vulkan backend
+zest_dx12.h             DirectX 12 backend (Windows)
+zest_metal.h            Metal backend (macOS)
+zest.cpp                Static library wrapper
+builtin_shaders/        Sources for Zest's embedded built-in shaders
+cmake/                  Reusable CMake modules (Vulkan, D3D12, Metal, Slang, SDL2)
 implementations/
-  impl_imgui.cpp/h      Dear ImGui integration
-  impl_timelinefx.h/c   TimelineVFX particle system
-  impl_slang.hpp        Slang shader compiler support
-examples/
-  SDL2/                 Example projects (PBR, shadows, compute, particles, etc.)
+  impl_imgui.cpp/h      Dear ImGui integration (bring your own Dear ImGui docking 1.92+)
+  impl_slang.hpp        Slang shader compiler integration (bring your own Slang SDK)
+tests/                  Self-contained test suite and C11 / Objective-C compile checks
+docs/                   Documentation site sources
 ```
 
-### Included Examples
+### Optional Implementations
 
-Credit to Sascha Willems for some of these examples where I re-implemented his original Vulkan examples in Zest.
+Files under `implementations/` are optional and require you to provide their third-party libraries:
 
-I highly recommend checking out the examples to learn how to use the library, all examples are heavily commented so they're a good resource to learn how to use Zest.
+- **`implementations/impl_imgui.{h,cpp}`** — Requires [Dear ImGui](https://github.com/ocornut/imgui) (`docking` branch, v1.92+) on your include path and `#define ImDrawIdx unsigned int` in your `imconfig.h` (Zest binds 32-bit index buffers). See [zest-template](https://github.com/peterigz/zest-template) for a minimal working setup.
+- **`implementations/impl_slang.hpp`** — Requires the [Slang](https://shader-slang.com/) headers and runtime libraries (included in the Vulkan SDK or via Homebrew). Enable with `-DZEST_ENABLE_SLANG=ON`.
 
-For convenience all examples use SDL2 for the windowing, but you can use whatever you want in your own projects.
+### Examples
 
-| Example | Description |
-|---------|-------------|
-| `zest-minimal-template` | Bare-minimum setup |
-| `zest-pbr-forward` | Physically-based forward rendering |
-| `zest-pbr-deferred` | Deferred rendering pipeline |
-| `zest-shadow-mapping` | Shadow maps |
-| `zest-cascading-shadows` | Cascaded shadow maps |
-| `zest-compute-example` | Compute shaders with Slang |
-| `zest-fonts` | MSDF font rendering |
-| `zest-instancing` | Instanced draw calls |
-| `zest-indirect-draw` | Indirect drawing with compute culling |
-| `zest-render-targets` | Off-screen render targets |
-| `zest-timelinefx` | Particle effects |
-| `zest-vaders` | Space Invaders demo |
-| `zest-imgui-template` | Dear ImGui integration |
+All full examples (PBR forward/deferred, cascaded shadows, GPU instancing, indirect draw, compute, MSDF fonts, bloom, TimelineFX particles, Space Invaders demo) live in **[zest-examples](https://github.com/peterigz/zest-examples)** so that adding `Zest` as a submodule pulls no example assets or third-party dependencies.
+
+Credit to Sascha Willems for several of the rendering examples re-implemented in Zest.
 
 ## Architecture Overview
 

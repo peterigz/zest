@@ -133,10 +133,13 @@ if(ZEST_ENABLE_METAL)
     message(STATUS "Metal support enabled: SPIRV-Cross from ${ZEST_METAL_SPIRV_CROSS_INCLUDE_DIR}, ${_zest_metal_shaderc_text}, deployment target ${CMAKE_OSX_DEPLOYMENT_TARGET}${_zest_metal_deployment_reason}")
 endif()
 
+set_property(GLOBAL PROPERTY ZEST_METAL_ENABLED_PROP "${ZEST_METAL_ENABLED}")
+
 if(NOT _zest_metal_included)
     # Compile the file that defines ZEST_METAL_IMPLEMENTATION as Objective-C or Objective-C++ without ARC, which zest_metal.h needs
     function(zest_metal_implementation_source TARGET_NAME SOURCE_FILE)
-        if(NOT ZEST_METAL_ENABLED)
+        get_property(_zest_enabled GLOBAL PROPERTY ZEST_METAL_ENABLED_PROP)
+        if(NOT _zest_enabled)
             return()
         endif()
         get_filename_component(_zest_metal_extension "${SOURCE_FILE}" EXT)

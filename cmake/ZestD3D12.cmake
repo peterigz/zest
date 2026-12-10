@@ -175,16 +175,23 @@ if(ZEST_ENABLE_D3D12)
     message(STATUS "D3D12 support enabled: Agility SDK ${ZEST_D3D12_AGILITY_VERSION}, SDK version ${ZEST_D3D12_SDK_VERSION}, ${_zest_d3d12_architecture} runtime")
 endif()
 
+set_property(GLOBAL PROPERTY ZEST_D3D12_ENABLED_PROP "${ZEST_D3D12_ENABLED}")
+set_property(GLOBAL PROPERTY ZEST_D3D12_RUNTIME_FILES_PROP "${ZEST_D3D12_RUNTIME_FILES}")
+set_property(GLOBAL PROPERTY ZEST_D3D12_DXC_RUNTIME_FILES_PROP "${ZEST_D3D12_DXC_RUNTIME_FILES}")
+
 if(NOT _zest_d3d12_included)
     # Copy the Agility runtime into D3D12/ and the DXC libraries beside the target after it builds
     function(zest_copy_d3d12_runtime TARGET_NAME)
-        if(NOT ZEST_D3D12_ENABLED)
+        get_property(_zest_enabled GLOBAL PROPERTY ZEST_D3D12_ENABLED_PROP)
+        if(NOT _zest_enabled)
             return()
         endif()
+        get_property(_zest_runtime_files GLOBAL PROPERTY ZEST_D3D12_RUNTIME_FILES_PROP)
+        get_property(_zest_dxc_runtime_files GLOBAL PROPERTY ZEST_D3D12_DXC_RUNTIME_FILES_PROP)
         add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${TARGET_NAME}>/D3D12"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ZEST_D3D12_RUNTIME_FILES} "$<TARGET_FILE_DIR:${TARGET_NAME}>/D3D12"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ZEST_D3D12_DXC_RUNTIME_FILES} "$<TARGET_FILE_DIR:${TARGET_NAME}>"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_zest_runtime_files} "$<TARGET_FILE_DIR:${TARGET_NAME}>/D3D12"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_zest_dxc_runtime_files} "$<TARGET_FILE_DIR:${TARGET_NAME}>"
             VERBATIM
         )
     endfunction()

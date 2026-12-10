@@ -81,6 +81,8 @@ if(NOT SDL2_FOUND)
     message(STATUS "Hint: On Windows, select SDL when installing Vulkan SDK, or see why the SDL2 download failed above. On macOS: brew install sdl2. On Linux: apt install libsdl2-dev")
 endif()
 
+set_property(GLOBAL PROPERTY ZEST_SDL2_DOWNLOADED_PROP "${ZEST_SDL2_DOWNLOADED}")
+
 if(NOT _zest_sdl2_included)
     # The SDK's SDL2main.lib is built against the release CRT, which conflicts with the debug CRT (LNK4098), and comes without its PDB (LNK4099)
     function(zest_ignore_sdl2main_crt TARGET_NAME)
@@ -91,7 +93,8 @@ if(NOT _zest_sdl2_included)
 
     # Nothing puts the downloaded SDL2.dll on PATH, so it's copied beside the target, as the D3D12 runtime is
     function(zest_copy_sdl2_runtime TARGET_NAME)
-        if(NOT ZEST_SDL2_DOWNLOADED)
+        get_property(_zest_sdl2_downloaded GLOBAL PROPERTY ZEST_SDL2_DOWNLOADED_PROP)
+        if(NOT _zest_sdl2_downloaded)
             return()
         endif()
         add_custom_command(TARGET ${TARGET_NAME} POST_BUILD

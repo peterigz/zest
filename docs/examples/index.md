@@ -1,10 +1,12 @@
 # Examples
 
-Working examples demonstrating Zest features. All examples can be built with CMake.
+Working examples demonstrating Zest features live in the companion **[zest-examples](https://github.com/peterigz/zest-examples)** repository (along with example assets and optional helpers such as `zest_utilities.h`). If you want a blank starter project instead, see **[zest-template](https://github.com/peterigz/zest-template)**.
 
 ## Building Examples
 
 ```bash
+git clone --recursive https://github.com/peterigz/zest-examples.git
+cd zest-examples
 cmake -B build -G "Visual Studio 17 2022"
 cmake --build build --config Release
 ```
@@ -213,14 +215,14 @@ Executables are in `build/examples/SDL2/Release/` (Windows) or `build/examples/S
 
 #### zest-tests {#tests}
 
-**Comprehensive test suite.**
+**Self-contained test suite** (lives in the main `Zest` repository).
 
 - Frame graph compilation tests
 - Pipeline state tests
 - Resource management tests
-- 36+ unit tests
+- Shared + backend suites (144 Vulkan, 139 + 104 D3D12, 139 + 59 Metal)
 
-**Source:** `examples/SDL2/zest-tests/`
+**Source:** `tests/` in [Zest](https://github.com/peterigz/zest)
 
 ---
 
@@ -260,10 +262,10 @@ int main() {
 
 ## Running from Source Directory
 
-Examples expect to be run from the repository root (for asset paths):
+Examples expect to be run from the `zest-examples` repository root (for asset paths):
 
 ```bash
-cd /path/to/zest
+cd /path/to/zest-examples
 ./build/examples/SDL2/Release/zest-pbr-forward.exe
 ```
 
