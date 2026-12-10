@@ -27,7 +27,7 @@ Runs 85 automated tests, executed twice — once with dynamic rendering (the def
 Run from the repository root (shader paths are relative to it):
 
 ```bash
-E:/Projects/C++/Zest-Build/examples/SDL2/Debug/zest-tests.exe
+E:/Projects/C++/Zest-Build/tests/Debug/zest-tests.exe --platform all
 ```
 
 Tests output colored pass/fail results to the console. Each test runs through multiple phases and validates expected outcomes against actual results. The process exit code is 0 only if every test passes in both render pass modes.

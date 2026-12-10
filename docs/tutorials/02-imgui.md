@@ -225,7 +225,7 @@ void HandleInput(app_t *app) {
 
 ## Complete Example
 
-See the full source at `examples/SDL2/zest-imgui-template/zest-imgui-template.cpp`.
+See the full source at `examples/SDL2/zest-imgui-template/zest-imgui-template.cpp` in [zest-examples](https://github.com/peterigz/zest-examples).
 
 ## Next Steps
 

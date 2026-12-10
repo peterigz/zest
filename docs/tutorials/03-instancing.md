@@ -2,7 +2,7 @@
 
 Learn to render thousands of objects efficiently using Zest's layer system.
 
-**Example:** `examples/SDL2/zest-instancing`
+**Example:** `examples/SDL2/zest-instancing` in [zest-examples](https://github.com/peterigz/zest-examples)
 
 ## What You'll Learn
 
@@ -145,7 +145,7 @@ void RenderCallback(zest_command_list command_list, void* user_data) {
 
 ## Full Example
 
-See `examples/SDL2/zest-instancing/zest-instancing.cpp` for the complete implementation.
+See `examples/SDL2/zest-instancing/zest-instancing.cpp` in [zest-examples](https://github.com/peterigz/zest-examples) for the complete implementation.
 
 ## Next Steps
 

@@ -4,7 +4,7 @@ This tutorial walks through the simplest possible Zest application - displaying 
 
 For all the tutorials we use SDL2 as the windowing library.
 
-**Example:** `examples/SDL2/zest-minimal-template`
+**Example:** `examples/SDL2/zest-minimal-template` in [zest-examples](https://github.com/peterigz/zest-examples)
 
 ## What You'll Learn
 
@@ -186,7 +186,7 @@ zest_frame_graph_cache_key_t key = zest_InitialiseCacheKey(context, &config, siz
 
 ## Complete Code
 
-See the full source at `examples/SDL2/zest-minimal-template/zest-minimal-template.cpp`.
+See the full source at `examples/SDL2/zest-minimal-template/zest-minimal-template.cpp` in [zest-examples](https://github.com/peterigz/zest-examples).
 
 
 ## Next Steps

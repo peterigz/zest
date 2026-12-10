@@ -2,7 +2,7 @@
 
 Learn to load and use textures with Zest's bindless descriptor system.
 
-**Example:** `examples/SDL2/zest-pbr-texture`
+**Example:** `examples/SDL2/zest-pbr-texture` in [zest-examples](https://github.com/peterigz/zest-examples)
 
 ## What You'll Learn
 
@@ -83,7 +83,7 @@ void main() {
 
 ## Full Example
 
-See `examples/SDL2/zest-pbr-texture/zest-pbr-texture.cpp` for complete implementation with PBR textures.
+See `examples/SDL2/zest-pbr-texture/zest-pbr-texture.cpp` in [zest-examples](https://github.com/peterigz/zest-examples) for complete implementation with PBR textures.
 
 ## Next Steps
 

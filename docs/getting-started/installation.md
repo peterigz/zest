@@ -176,7 +176,7 @@ If you want to use the [Slang](https://shader-slang.com/) shader compiler for ru
 cmake -B build -DZEST_ENABLE_SLANG=ON
 ```
 
-This enables the `zest-compute-example` which demonstrates Slang integration with compute shaders.
+This enables the Slang shader tests in `zest-tests` (and the Slang examples in [zest-examples](https://github.com/peterigz/zest-examples), such as `zest-compute-example`).
 
 To compile Slang only in some configurations, so that release builds have no Slang dependency, list them in
 `ZEST_SLANG_CONFIGS`. `ZEST_ENABLE_SLANG` is then only defined in those configurations, so guard Slang code with

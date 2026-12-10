@@ -5193,6 +5193,10 @@ ZEST_API zest_device zest_implsdl2_CreateD3D12Device(zest_window_data_t *window_
 ZEST_API zest_device zest_implglfw_CreateD3D12Device(zest_device_init_flags flags);
 //Matches zest_implsdl2_CreateVulkanDevice's parameters too, and ignores window_data. For validation, call zest_PrepareMetalValidation before creating the window
 ZEST_API zest_device zest_implsdl2_CreateMetalDevice(zest_window_data_t *window_data, zest_device_init_flags flags);
+//Metal reads its validation settings when the process makes its first Metal device, and creating a window makes one.
+//So call this before creating a window when the device will be created with validation flags, passing those flags.
+//It does nothing without zest_device_init_flag_enable_validation_layers, and a launcher that sets MTL_DEBUG_LAYER=1 doesn't need it.
+ZEST_API void zest_PrepareMetalValidation(zest_device_init_flags flags);
 //Add a required Vulkan instance extension, e.g. the surface extensions reported by
 //glfwGetRequiredInstanceExtensions or SDL_Vulkan_GetInstanceExtensions. Vulkan only: other
 //backends have no instance extensions and ignore this list, so calling this is a no-op there.

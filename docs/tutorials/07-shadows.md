@@ -2,7 +2,7 @@
 
 Learn to implement shadow mapping with depth render targets.
 
-**Example:** `examples/SDL2/zest-shadow-mapping`
+**Example:** `examples/SDL2/zest-shadow-mapping` in [zest-examples](https://github.com/peterigz/zest-examples)
 
 ## What You'll Learn
 
@@ -88,9 +88,9 @@ float ShadowCalculation(vec4 light_space_pos) {
 
 ## Full Example
 
-See `examples/SDL2/zest-shadow-mapping/zest-shadow-mapping.cpp` for complete implementation.
+See `examples/SDL2/zest-shadow-mapping/zest-shadow-mapping.cpp` in [zest-examples](https://github.com/peterigz/zest-examples) for complete implementation.
 
-Also check `examples/SDL2/zest-cascading-shadows/` for cascaded shadow maps.
+Also check `examples/SDL2/zest-cascading-shadows/` in [zest-examples](https://github.com/peterigz/zest-examples) for cascaded shadow maps.
 
 ## Next Steps
 

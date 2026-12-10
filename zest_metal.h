@@ -564,10 +564,6 @@ static NSInteger zest__mtl_forced_command_buffer_error = 0;
 static id<MTLCommandBuffer> zest__mtl_forced_failed_command_buffer = nil;
 
 ZEST_API id<MTLDevice> zest_GetMetalDevice(zest_device device);
-//Metal reads its validation settings when the process makes its first Metal device, and creating a window makes one.
-//So call this before creating a window when the device will be created with validation flags, passing those flags.
-//It does nothing without zest_device_init_flag_enable_validation_layers, and a launcher that sets MTL_DEBUG_LAYER=1 doesn't need it.
-ZEST_API void zest_PrepareMetalValidation(zest_device_init_flags flags);
 
 //What a render pipeline state is made from, zeroed so its bytes key the device's cache
 typedef struct zest_mtl_pipeline_key_t {
