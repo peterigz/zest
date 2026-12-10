@@ -1,11 +1,6 @@
 #pragma once
 
 #include <zest.h>
-#define IMGUI_DEFINE_MATH_OPERATORS
-#include "imgui/imgui.h"
-#include <imgui/misc/freetype/imgui_freetype.h>
-
-typedef void(*zest_destroy_window_callback)(zest_context context);
 
 typedef struct zest_imgui_push_t {
 	zest_vec4 transform;
@@ -13,6 +8,12 @@ typedef struct zest_imgui_push_t {
 	zest_uint font_sampler_index;
 	zest_uint image_layer;
 } zest_imgui_push_t;
+
+#ifndef ZEST_IMGUI_SHADERS_ONLY
+#define IMGUI_DEFINE_MATH_OPERATORS
+#include "imgui.h"
+
+typedef void(*zest_destroy_window_callback)(zest_context context);
 
 typedef struct zest_imgui_render_state_t {
 	zest_pipeline pipeline;
@@ -87,6 +88,7 @@ void zest__imgui_render_viewport(ImGuiViewport* vp, void* render_arg);
 void zest__imgui_destroy_viewport(ImGuiViewport* viewport);
 zest_buffer zest__imgui_get_vertex_buffer_size(zest_context context, zest_resource_node node);
 zest_buffer zest__imgui_get_index_buffer_size(zest_context context, zest_resource_node node);
+#endif // !ZEST_IMGUI_SHADERS_ONLY
 
 //----------------------
 //Imgui vert shader

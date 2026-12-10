@@ -3743,7 +3743,7 @@ zest_bool zest__vk_create_set_pool(zest_device device, zest_context context, zes
     type_counts_map type_counts = ZEST__ZERO_INIT(type_counts_map);
     zest_vec_foreach(i, layout->backend->layout_bindings) {
         VkDescriptorSetLayoutBinding *binding = &layout->backend->layout_bindings[i];
-        bool is_purely_immutable_sampler = (binding->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER && binding->pImmutableSamplers != NULL);
+        zest_bool is_purely_immutable_sampler = (binding->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER && binding->pImmutableSamplers != NULL);
 
         if (!is_purely_immutable_sampler) {
 			zest_uint current_count = 0;
@@ -6497,7 +6497,7 @@ void zest__vk_blit_image_mip(const zest_command_list command_list, zest_resource
     blit.srcOffsets[1].y = mip_height;
     blit.srcOffsets[1].z = 1;
 
-    bool same_size = (blit.srcOffsets[1].x == blit.dstOffsets[1].x && blit.srcOffsets[1].y == blit.dstOffsets[1].y);
+    zest_bool same_size = (blit.srcOffsets[1].x == blit.dstOffsets[1].x && blit.srcOffsets[1].y == blit.dstOffsets[1].y);
 
     vkCmdBlitImage(
         command_list->backend->command_buffer,

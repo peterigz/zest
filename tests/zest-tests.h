@@ -2,10 +2,8 @@
 
 #include <SDL.h>
 #include <zest.h>
+#define ZEST_IMGUI_SHADERS_ONLY
 #include "implementations/impl_imgui.h"
-#include "imgui/imgui.h"
-#include <imgui/misc/freetype/imgui_freetype.h>
-#include <imgui/backends/imgui_impl_sdl2.h>
 
 #define TEST_COUNT 160
 #define MAX_TEST_RESOURCES 500

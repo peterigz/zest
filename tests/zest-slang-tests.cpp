@@ -5,7 +5,7 @@
 #include <unistd.h>
 #endif
 
-#define SLANG_TEST_SHADER_PATH "examples/SDL2/zest-tests/shaders/slang"
+#define SLANG_TEST_SHADER_PATH "tests/shaders/slang"
 #define SLANG_TEST_RELOAD_PATH "zest_slang_hot_reload_test"
 #define SLANG_TEST_PARTICLE_COUNT 100
 
@@ -355,42 +355,33 @@ int test__slang_type_size(ZestTests *tests, Test *test) {
 	return test->result;
 }
 
-struct SlangTimelineFXStride {
+struct SlangStructStride {
 	const char *type;
 	zest_size stride;
 };
 
-//Every struct impl_timelinefx.c gives a structured view, at the row size it uses for that view
-static const SlangTimelineFXStride slang_timelinefx_strides[] = {
-	{ "tfx_image_data", 48 },					//tfx_gpu_image_data_t
-	{ "tfx_emitter_properties", 32 },			//tfx_gpu_particle_properties_t
-	{ "tfx_gpu_graph_data", 48 },				//tfx_gpu_graph_data_t
-	{ "tfx_instance", 48 },						//tfx_instance_t
-	{ "tfx_ribbon_emitter", 96 },				//tfx_gpu_ribbon_emitter_t, ZEST__TFX_RIBBON_EMITTER_ROW_BYTES
-	{ "tfx_ribbon", 48 },						//tfx_ribbon_t, tfxRIBBON_SIZE
-	{ "tfx_ribbon_vertex_row", 32 },			//tfx_ribbon_vertex_t
-	{ "tfx_gpu_particle_hot", 32 },				//tfx_gpu_particle_hot_t
-	{ "tfx_gpu_particle_cold", 64 },			//tfx_gpu_particle_cold_t
-	{ "tfx_gpu_particle_noise", 16 },			//tfx_gpu_particle_noise_t
-	{ "tfx_gpu_particle_dispatch", 128 },		//tfx_gpu_particle_dispatch_t
-	{ "tfx_gpu_particle_tick", 64 },			//tfx_gpu_particle_tick_t
-	{ "tfx_gpu_spawn_location", 32 },			//tfx_gpu_spawn_location_t
-	{ "tfx_gpu_particle_spawn", 112 },			//tfx_gpu_particle_spawn_t
-	{ "tfx_animation_instance", 64 },			//tfx_animation_instance_t, ANIMATION_INSTANCE_ROW_BYTES in particle techniques
+//Fixture structs across 16 to 128 byte rows keep the same stride across Vulkan, D3D12 and Metal
+static const SlangStructStride slang_struct_strides[] = {
+	{ "fixture_row_16", 16 },
+	{ "fixture_row_32", 32 },
+	{ "fixture_row_48", 48 },
+	{ "fixture_row_64", 64 },
+	{ "fixture_row_96", 96 },
+	{ "fixture_row_112", 112 },
+	{ "fixture_row_128", 128 },
 };
 
-//TimelineFX's structs keep the stride of their C rows on the device's target, so one stride serves both backends
-int test__slang_timelinefx_strides(ZestTests *tests, Test *test) {
+int test__slang_struct_strides(ZestTests *tests, Test *test) {
 	zest_device device = tests->device;
-	zest_slang_session session = slang_test__create_session(device, "submodules/timelinefxlib/Shaders", ZEST_FALSE);
+	zest_slang_session session = slang_test__create_session(device, SLANG_TEST_SHADER_PATH, ZEST_FALSE);
 	if (!session) {
 		test->result = 1;
 		test->frame_count++;
 		return test->result;
 	}
-	for (size_t type_index = 0; type_index != sizeof(slang_timelinefx_strides) / sizeof(slang_timelinefx_strides[0]); ++type_index) {
-		const SlangTimelineFXStride *expected = &slang_timelinefx_strides[type_index];
-		zest_size stride = zest_slang_GetTypeSize(session, "timelinefx", expected->type);
+	for (size_t type_index = 0; type_index != sizeof(slang_struct_strides) / sizeof(slang_struct_strides[0]); ++type_index) {
+		const SlangStructStride *expected = &slang_struct_strides[type_index];
+		zest_size stride = zest_slang_GetTypeSize(session, "reflection_fixture", expected->type);
 		if (stride != expected->stride) {
 			ZEST_PRINT("\t%s has a stride of %zu, expected %zu: %s", expected->type, (size_t)stride, (size_t)expected->stride, zest_slang_GetLastError(session));
 			test->result |= 1;

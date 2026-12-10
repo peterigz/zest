@@ -79,9 +79,8 @@ to execute things on the GPU and handle the tedious tasks of synchronization, ba
 This is for programmers that don't want bloat and features that they won't need, rather they can code their own 
 things without a complex renderer getting in the way.
 
-There is also a zest_utilities.h file which is more of an example file that is used by all the examples to 
-show how you can implement various things such as loading images, fonts, opening windows with sdl or glfw etc. 
-You don't have to use this file but it can help with just getting started with the library.
+Examples and optional utilities (such as image loading, MSDF fonts, and GLTF loading in zest_utilities.h) live in
+the companion zest-examples repository. You don't need them to use Zest itself.
 
 This is a more forward looking library in that Vulkan 1.2 is the minimum requirement and the GPU must be able to 
 handle bindless descriptor sets and dynamic rendering and so it's more for desktop rendering, this is not a renderer
@@ -23823,8 +23822,6 @@ void zest_implsdl2_SetWindowMode(zest_context context, zest_window_mode mode) {
 #endif
 
 #endif
-
-#include "zest_utilities.h"
 
 #ifdef ZEST_VULKAN_IMPLEMENTATION
 #include "zest_vulkan.h"

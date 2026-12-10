@@ -11,7 +11,6 @@
 #define ZEST_TEST_MODE
 #include "zest-tests.h"
 #include "zest.h"
-#include "imgui_internal.h"
 #include "zest-frame-graph-tests.cpp"
 #include "zest-frame-graph-stress.cpp"
 #include "zest-pipeline-tests.cpp"
@@ -187,7 +186,7 @@ void InitialiseTests(ZestTests *tests) {
 	RegisterTest(tests, { "Slang Debug Info", test__slang_debug_info, 0, 1, 0, 0, tests->headless_create_info });
 	RegisterTest(tests, { "Slang Hot Reload", test__slang_hot_reload, 0, 1, 0, 0, tests->headless_create_info });
 	RegisterTest(tests, { "Slang Shadowing Module", test__slang_shadowing_module, 0, 1, 0, 0, tests->headless_create_info });
-	RegisterTest(tests, { "Slang TimelineFX Strides", test__slang_timelinefx_strides, 0, 1, 0, 0, tests->headless_create_info });
+	RegisterTest(tests, { "Slang Struct Strides", test__slang_struct_strides, 0, 1, 0, 0, tests->headless_create_info });
 #endif
 	RegisterTest(tests, { "Shader Hot Reload Keeps Macros", test__shader_hot_reload_keeps_macros, 0, 1, 0, 0, tests->simple_create_info });
 	//Device reset tests run their own reset cycles internally, which rebuilds the bindless index

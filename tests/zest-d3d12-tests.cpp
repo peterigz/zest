@@ -671,8 +671,7 @@ int test_d3d12_dxc_missing(void) {
 	return failed | finish_device(device);
 }
 
-#define D3D12_HLSL_SHADER_PATH "examples/SDL2/zest-tests/shaders/hlsl/"
-#define D3D12_COMMON_HLSL_SHADER_PATH "examples/Common/shaders/hlsl/"
+#define D3D12_HLSL_SHADER_PATH "tests/shaders/hlsl/"
 
 struct D3D12TestShaderFile {
 	const char *folder;
@@ -686,7 +685,7 @@ static const D3D12TestShaderFile d3d12_test_shader_files[] = {
 	{ D3D12_HLSL_SHADER_PATH, "image_verify.comp.hlsl", "cs_6_0" },
 	{ D3D12_HLSL_SHADER_PATH, "image_write2.comp.hlsl", "cs_6_0" },
 	{ D3D12_HLSL_SHADER_PATH, "stride_check.comp.hlsl", "cs_6_0" },
-	{ D3D12_COMMON_HLSL_SHADER_PATH, "genbrdflut.comp.hlsl", "cs_6_0" },
+	{ D3D12_HLSL_SHADER_PATH, "genbrdflut.comp.hlsl", "cs_6_0" },
 	{ D3D12_HLSL_SHADER_PATH, "instance.vert.hlsl", "vs_6_0" },
 	{ D3D12_HLSL_SHADER_PATH, "instance.frag.hlsl", "ps_6_0" },
 	{ D3D12_HLSL_SHADER_PATH, "vertex.vert.hlsl", "vs_6_0" },
@@ -927,29 +926,14 @@ struct D3D12SlangEntry {
 	zest_uint stage;
 };
 
-//Every entry point of timelinefx.slang in its default configuration, then particle.slang's compute stage, as its vertex stage writes SV_PointSize
+//Compute, vertex and fragment entry points of the self-contained Slang fixture
 static const D3D12SlangEntry d3d12_slang_entries[] = {
-	{ "timelinefx", "simulate_particles", 5 },
-	{ "timelinefx", "tfx_ribbon_compute", 5 },
-	{ "timelinefx", "tfx_sprite_playback", 5 },
-	{ "timelinefx", "tfx_ribbon_playback", 5 },
-	{ "timelinefx", "tfx_sprite_bounds", 5 },
-	{ "timelinefx", "tfx_ribbon_bounds", 5 },
-	{ "timelinefx", "tfx_billboard_vertex", 1 },
-	{ "timelinefx", "tfx_billboard_lit_vertex", 1 },
-	{ "timelinefx", "tfx_billboard_baked_vertex", 1 },
-	{ "timelinefx", "tfx_billboard_baked_lit_vertex", 1 },
-	{ "timelinefx", "tfx_ribbon_vertex", 1 },
-	{ "timelinefx", "tfx_ribbon_lit_vertex", 1 },
-	{ "timelinefx", "tfx_billboard_fragment", 0 },
-	{ "timelinefx", "tfx_billboard_cutout_fragment", 0 },
-	{ "timelinefx", "tfx_billboard_lit_fragment", 0 },
-	{ "timelinefx", "tfx_billboard_lit_cutout_fragment", 0 },
-	{ "timelinefx", "tfx_ribbon_fragment", 0 },
-	{ "timelinefx", "tfx_ribbon_cutout_fragment", 0 },
-	{ "timelinefx", "tfx_ribbon_lit_fragment", 0 },
-	{ "timelinefx", "tfx_ribbon_lit_cutout_fragment", 0 },
-	{ "particle", "computeMain", 5 },
+	{ "reflection_fixture", "compute_update", 5 },
+	{ "reflection_fixture", "compute_image", 5 },
+	{ "reflection_fixture", "vertex_main", 1 },
+	{ "reflection_fixture", "fragment_main", 0 },
+	{ "reflection_fixture", "vertex_split_push", 1 },
+	{ "reflection_fixture", "fragment_split_push", 0 },
 };
 #define D3D12_SLANG_ENTRY_COUNT (sizeof(d3d12_slang_entries) / sizeof(d3d12_slang_entries[0]))
 
@@ -967,10 +951,10 @@ static int compile_slang_dxil_set(zest_device device, zest_slang_blob_t *out_blo
 	if (!device->slang_info) {
 		zest_slang_InitialiseSession(device);
 	}
-	const char *search_paths[2] = { "submodules/timelinefxlib/Shaders", "examples/SDL2/zest-compute-example/shaders" };
+	const char *search_paths[1] = { "tests/shaders/slang" };
 	zest_slang_session_info_t info = zest_slang_DefaultSessionInfo();
 	info.search_paths = search_paths;
-	info.search_path_count = 2;
+	info.search_path_count = 1;
 	zest_slang_session session = zest_slang_CreateSession(device, &info);
 	if (!session) {
 		ZEST_PRINT("\tNo Slang session: %s", zest_slang_GetCreateSessionError(device));
@@ -1382,28 +1366,28 @@ int test_d3d12_root_signatures_from_shaders(void) {
 #ifdef ZEST_ENABLE_SLANG
 	zest_slang_blob_t slang_blobs[D3D12_SLANG_ENTRY_COUNT];
 	failed |= compile_slang_dxil_set(device, slang_blobs);
-	zest_uint baked_vertex = ZEST_INVALID;
-	zest_uint billboard_fragment = ZEST_INVALID;
+	zest_uint split_vertex = ZEST_INVALID;
+	zest_uint split_fragment = ZEST_INVALID;
 	for (zest_uint entry_index = 0; entry_index != D3D12_SLANG_ENTRY_COUNT; ++entry_index) {
 		zest_slang_blob_t *blob = &slang_blobs[entry_index];
-		if (!strcmp(d3d12_slang_entries[entry_index].entry_point, "tfx_billboard_baked_vertex")) baked_vertex = entry_index;
-		if (!strcmp(d3d12_slang_entries[entry_index].entry_point, "tfx_billboard_fragment")) billboard_fragment = entry_index;
+		if (!strcmp(d3d12_slang_entries[entry_index].entry_point, "vertex_split_push")) split_vertex = entry_index;
+		if (!strcmp(d3d12_slang_entries[entry_index].entry_point, "fragment_split_push")) split_fragment = entry_index;
 		if (!blob->data) continue;
 		const void *data = blob->data;
 		size_t size = (size_t)blob->size;
 		failed |= create_root_signature_from_blobs(device, &data, &size, 1, d3d12_slang_entries[entry_index].entry_point, &layout);
 		created_count++;
 	}
-	if (baked_vertex != ZEST_INVALID && billboard_fragment != ZEST_INVALID && slang_blobs[baked_vertex].data && slang_blobs[billboard_fragment].data) {
-		const void *datas[2] = { slang_blobs[baked_vertex].data, slang_blobs[billboard_fragment].data };
-		size_t sizes[2] = { (size_t)slang_blobs[baked_vertex].size, (size_t)slang_blobs[billboard_fragment].size };
-		failed |= create_root_signature_from_blobs(device, datas, sizes, 2, "tfx_billboard_baked_vertex + tfx_billboard_fragment", &layout);
+	if (split_vertex != ZEST_INVALID && split_fragment != ZEST_INVALID && slang_blobs[split_vertex].data && slang_blobs[split_fragment].data) {
+		const void *datas[2] = { slang_blobs[split_vertex].data, slang_blobs[split_fragment].data };
+		size_t sizes[2] = { (size_t)slang_blobs[split_vertex].size, (size_t)slang_blobs[split_fragment].size };
+		failed |= create_root_signature_from_blobs(device, datas, sizes, 2, "vertex_split_push + fragment_split_push", &layout);
 		created_count++;
-		zest_bool baked_shape = layout.push_count == 2 && layout.pushes[0].shader_register == 2 && layout.pushes[0].visibility == D3D12_SHADER_VISIBILITY_VERTEX &&
+		zest_bool split_shape = layout.push_count == 2 && layout.pushes[0].shader_register == 2 && layout.pushes[0].visibility == D3D12_SHADER_VISIBILITY_VERTEX &&
 			layout.pushes[1].shader_register == 1 && layout.pushes[1].visibility == D3D12_SHADER_VISIBILITY_PIXEL && layout.push_as_cbv;
-		ZEST_PRINT("\tBaked billboard: %u push registers, b%u for %s and b%u for %s, %s", layout.push_count, layout.pushes[0].shader_register, layout.pushes[0].visibility == D3D12_SHADER_VISIBILITY_VERTEX ? "vertex" : "other",
+		ZEST_PRINT("\tSplit push pair: %u push registers, b%u for %s and b%u for %s, %s", layout.push_count, layout.pushes[0].shader_register, layout.pushes[0].visibility == D3D12_SHADER_VISIBILITY_VERTEX ? "vertex" : "other",
 			layout.pushes[1].shader_register, layout.pushes[1].visibility == D3D12_SHADER_VISIBILITY_PIXEL ? "pixel" : "other", layout.push_as_cbv ? "root CBVs" : "root constants");
-		failed |= !baked_shape;
+		failed |= !split_shape;
 	} else {
 		failed = 1;
 	}

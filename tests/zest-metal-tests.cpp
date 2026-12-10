@@ -3697,7 +3697,7 @@ int test_metal_shader_compile(void) {
 	zest_file sources[METAL_COMPILE_SOURCE_COUNT] = {};
 	for (zest_uint source_index = 0; source_index != METAL_COMPILE_SOURCE_COUNT; ++source_index) {
 		char path[256];
-		snprintf(path, sizeof(path), "examples/SDL2/zest-tests/shaders/glsl/%s", metal_compile_test_files[source_index]);
+		snprintf(path, sizeof(path), "tests/shaders/glsl/%s", metal_compile_test_files[source_index]);
 		sources[source_index] = zest_ReadEntireFile(device, path, ZEST_TRUE);
 		failed |= sources[source_index] == NULL;
 	}
@@ -3804,10 +3804,10 @@ static zest_bool metal_convert_file(zest_device device, zest_shader_handle shade
 	return converted;
 }
 
-//Every GLSL file under examples, so a new example's shaders are converted too. Returns how many of the two alias shaders converted.
-static int metal_convert_example_shaders(zest_device device, zest_shader_handle *stage_handles, zest_uint *out_found_count, zest_uint *out_converted_count) {
-	char examples_folder[] = "examples";
-	char *roots[] = { examples_folder, NULL };
+//Every GLSL file under tests/shaders/glsl, including the two aliased uniform block fixtures. Returns how many of the two alias shaders converted.
+static int metal_convert_test_shaders(zest_device device, zest_shader_handle *stage_handles, zest_uint *out_found_count, zest_uint *out_converted_count) {
+	char shaders_folder[] = "tests/shaders/glsl";
+	char *roots[] = { shaders_folder, NULL };
 	FTS *walk = fts_open(roots, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
 	if (!walk) return 0;
 	int alias_count = 0;
@@ -3828,7 +3828,7 @@ static int metal_convert_example_shaders(zest_device device, zest_shader_handle 
 			continue;
 		}
 		(*out_converted_count)++;
-		if (strstr(entry->fts_path, "zest-cascading-shadows/shaders/glsl/scene.frag") || strstr(entry->fts_path, "zest-pbr-deferred/shaders/glsl/deferred_lighting.frag")) alias_count++;
+		if (strstr(entry->fts_path, "alias_uniform_a.frag") || strstr(entry->fts_path, "alias_uniform_b.frag")) alias_count++;
 	}
 	fts_close(walk);
 	return alias_count;
@@ -3846,7 +3846,7 @@ int test_metal_shader_conversion(void) {
 	stage_handles[zest_compute_shader] = zest_CreateShader(device, glsl_empty_compute, zest_compute_shader, "zest_conversion_compute", NULL, ZEST_TRUE);
 
 	//The cost of a shader's first conversion, then of finding it in the cache
-	zest_file timed_source = zest_ReadEntireFile(device, "examples/SDL2/zest-pbr-texture/shaders/glsl/pbr_texture.frag", ZEST_TRUE);
+	zest_file timed_source = zest_ReadEntireFile(device, "tests/shaders/glsl/alias_uniform_a.frag", ZEST_TRUE);
 	failed |= !timed_source || !compile_test_source(device, stage_handles[zest_fragment_shader], timed_source, NULL);
 	if (timed_source) zest_FreeFile(device, timed_source);
 	zest_shader fragment_shader = zest_GetShader(stage_handles[zest_fragment_shader]);
@@ -3858,7 +3858,7 @@ int test_metal_shader_conversion(void) {
 	zest_microsecs again_start = zest_Microsecs();
 	failed |= !zest__mtl_shader_function(device, fragment_shader, zest_fragment_shader, ZEST_FALSE, &again, error, sizeof(error));
 	zest_microsecs again_time = zest_Microsecs() - again_start;
-	ZEST_PRINT("\tpbr_texture.frag converted in %llu us, and came from the cache in %llu us", (unsigned long long)first_time, (unsigned long long)again_time);
+	ZEST_PRINT("\talias_uniform_a.frag converted in %llu us, and came from the cache in %llu us", (unsigned long long)first_time, (unsigned long long)again_time);
 	failed |= !first.function || again.function != first.function || zest_map_size(backend->shader_functions) != 1;
 
 	//Another binary is another entry
@@ -3869,16 +3869,16 @@ int test_metal_shader_conversion(void) {
 	zest_uint found_count = 0;
 	zest_uint converted_count = 0;
 	zest_microsecs walk_start = zest_Microsecs();
-	int alias_count = metal_convert_example_shaders(device, stage_handles, &found_count, &converted_count);
+	int alias_count = metal_convert_test_shaders(device, stage_handles, &found_count, &converted_count);
 	zest_microsecs walk_time = zest_Microsecs() - walk_start;
-	ZEST_PRINT("\t%u of %u example shaders converted, %i of the 2 alias shaders among them, %u distinct in the cache", converted_count, found_count, alias_count, zest_map_size(backend->shader_functions));
+	ZEST_PRINT("\t%u of %u test shaders converted, %i of the 2 alias shaders among them, %u distinct in the cache", converted_count, found_count, alias_count, zest_map_size(backend->shader_functions));
 	ZEST_PRINT("\tEach took %llu us on average to compile from GLSL and convert", (unsigned long long)(found_count ? walk_time / found_count : 0));
 	failed |= found_count == 0 || converted_count != found_count || alias_count != 2;
 
 	zest_mtl_shader_function_t function = {};
-	failed |= !metal_convert_file(device, stage_handles[zest_compute_shader], "examples/SDL2/zest-tests/shaders/glsl/buffer_write.comp", &function, error, sizeof(error));
+	failed |= !metal_convert_file(device, stage_handles[zest_compute_shader], "tests/shaders/glsl/buffer_write.comp", &function, error, sizeof(error));
 	failed |= function.local_size[0] != 8 || function.local_size[1] != 8 || function.local_size[2] != 1;
-	failed |= !metal_convert_file(device, stage_handles[zest_compute_shader], "examples/SDL2/zest-tests/shaders/glsl/stride_check.comp", &function, error, sizeof(error));
+	failed |= !metal_convert_file(device, stage_handles[zest_compute_shader], "tests/shaders/glsl/stride_check.comp", &function, error, sizeof(error));
 	failed |= function.local_size[0] != 64 || function.local_size[1] != 1 || function.local_size[2] != 1;
 
 	failed |= !metal_convert_source(device, stage_handles[zest_vertex_shader], metal_reflect_vertex_source, &function, error, sizeof(error));
@@ -4506,7 +4506,7 @@ int test_metal_lazy_binding_order(void) {
 }
 
 #define METAL_IMMEDIATE_ELEMENTS 64
-#define METAL_BUFFER_WRITE_PATH "examples/SDL2/zest-tests/shaders/glsl/buffer_write.comp"
+#define METAL_BUFFER_WRITE_PATH "tests/shaders/glsl/buffer_write.comp"
 
 //An 8x1x1 dispatch of buffer_write stores (x + added, 0, 0, 0) at element x, with the push sent before the bind as pbr_functions.cpp does
 static int run_metal_immediate_write(zest_device device, zest_device_queue_type queue_type, zest_compute compute, zest_buffer buffer, zest_uint buffer_index, float added) {
@@ -5088,7 +5088,7 @@ int test_metal_pass_encoder_order(void) {
 	zest_shader_handle fragment_shader = zest_CreateShader(device, metal_sample_fragment_source, zest_fragment_shader, "order_fragment", NULL, ZEST_TRUE);
 	MetalEncoderOrder order = {};
 	order.pipeline_template = metal_no_input_template(device, "Order Sample", vertex_shader, fragment_shader);
-	zest_shader_handle compute_shader = zest_CreateShaderFromFile(device, "examples/SDL2/zest-tests/shaders/glsl/buffer_write.comp", "order_buffer_write", zest_compute_shader, NULL, ZEST_TRUE);
+	zest_shader_handle compute_shader = zest_CreateShaderFromFile(device, "tests/shaders/glsl/buffer_write.comp", "order_buffer_write", zest_compute_shader, NULL, ZEST_TRUE);
 	zest_compute_handle compute_handle = zest_CreateCompute(device, "Order Buffer Write", compute_shader);
 	order.compute = compute_handle.value ? zest_GetCompute(compute_handle) : NULL;
 	zest_buffer_info_t written_info = zest_CreateBufferInfo(zest_buffer_type_storage, zest_memory_usage_gpu_only);
@@ -5356,7 +5356,7 @@ int test_metal_cross_queue_order(void) {
 	zest_create_context_info_t info = zest_CreateContextInfo();
 	zest_context context = zest_CreateHeadlessContext(device, &info);
 	if (!context) return 1 | finish_metal_device(device);
-	zest_shader_handle shader = zest_CreateShaderFromFile(device, "examples/SDL2/zest-tests/shaders/glsl/image_write2.comp", "cross_queue_image_write", zest_compute_shader, NULL, ZEST_TRUE);
+	zest_shader_handle shader = zest_CreateShaderFromFile(device, "tests/shaders/glsl/image_write2.comp", "cross_queue_image_write", zest_compute_shader, NULL, ZEST_TRUE);
 	zest_compute_handle compute_handle = zest_CreateCompute(device, "Cross Queue Image Write", shader);
 	zest_uint words[METAL_CROSS_WORD_COUNT];
 	for (zest_uint index = 0; index != METAL_CROSS_WORD_COUNT; ++index) words[index] = index * 7u + 3u;
