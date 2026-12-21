@@ -323,10 +323,14 @@ int RunTests(ZestTests *tests) {
 	return completed_tests;
 }
 
-static zest_device CreateSuiteDevice(zest_platform_type platform, const char **instance_extensions, unsigned int extension_count, zest_bool force_legacy_render_pass) {
+static zest_device CreateSuiteDevice(zest_platform_type platform, const char **instance_extensions, unsigned int extension_count, zest_bool force_legacy) {
 #ifdef ZEST_ENABLE_D3D12
 	if (platform == zest_platform_d3d12) {
-		return zest_EndDeviceBuilder(BeginD3D12TestBuilder());
+		zest_device_builder builder = BeginD3D12TestBuilder();
+		if (force_legacy) {
+			zest_DeviceBuilderForceLegacyBarriers(builder);
+		}
+		return zest_EndDeviceBuilder(builder);
 	}
 #endif
 #ifdef ZEST_ENABLE_METAL
@@ -341,7 +345,7 @@ static zest_device CreateSuiteDevice(zest_platform_type platform, const char **i
 	zest_AddDeviceBuilderValidation(device_builder);	//TEMP: leak experiment
 	zest_DeviceBuilderLogToConsole(device_builder);
 	zest_DeviceBuilderLogToMemory(device_builder);
-	if (force_legacy_render_pass) {
+	if (force_legacy) {
 		zest_DeviceBuilderForceLegacyRenderPass(device_builder);
 	}
 	// The pipeline-state tests exercise tessellation/geometry/wireframe pipelines, so opt in to
@@ -352,15 +356,16 @@ static zest_device CreateSuiteDevice(zest_platform_type platform, const char **i
 #else
 	(void)instance_extensions;
 	(void)extension_count;
-	(void)force_legacy_render_pass;
+	(void)force_legacy;
 	return NULL;
 #endif
 }
 
 //Runs the full test suite on a fresh device. The render pass mode (dynamic rendering vs legacy
-//VkRenderPass) is a device creation decision, so covering both paths means building the device
-//twice; the same SDL window can back consecutive device lifetimes.
-int RunSuite(zest_platform_type platform, zest_window_data_t *window_data, const char **instance_extensions, unsigned int extension_count, zest_bool force_legacy_render_pass, int *total_out) {
+//VkRenderPass) and D3D12 barrier mode (Enhanced Barriers vs legacy ResourceBarrier) are device
+//creation decisions, so covering both paths means building the device twice; the same SDL window
+//can back consecutive device lifetimes.
+int RunSuite(zest_platform_type platform, zest_window_data_t *window_data, const char **instance_extensions, unsigned int extension_count, zest_bool force_legacy, int *total_out) {
 	zest_create_context_info_t create_info = zest_CreateContextInfo();
 
 	ZestTests tests = {};
@@ -369,7 +374,7 @@ int RunSuite(zest_platform_type platform, zest_window_data_t *window_data, const
 	tests.headless_create_info = create_info;
 	tests.headless_create_info.flags |= zest_context_init_flag_headless;
 
-	tests.device = CreateSuiteDevice(platform, instance_extensions, extension_count, force_legacy_render_pass);
+	tests.device = CreateSuiteDevice(platform, instance_extensions, extension_count, force_legacy);
 	if (!tests.device) {
 		ZEST_PRINT("\033[31mThe suite's device couldn't be created, so none of its tests ran.\033[0m");
 		*total_out = 1;
@@ -386,9 +391,14 @@ int RunSuite(zest_platform_type platform, zest_window_data_t *window_data, const
 	}
 #endif
 
-	if (!force_legacy_render_pass && zest__using_legacy_render_pass(tests.device)) {
+	if (platform == zest_platform_vulkan && !force_legacy && zest__using_legacy_render_pass(tests.device)) {
 		ZEST_PRINT("\033[33mWARNING: dynamic rendering is not supported on this device, this run will use the legacy render pass path instead.\033[0m");
 	}
+#ifdef ZEST_ENABLE_D3D12
+	if (platform == zest_platform_d3d12 && !force_legacy && zest__using_legacy_barriers(tests.device)) {
+		ZEST_PRINT("\033[33mWARNING: enhanced barriers are not supported on this device, this run will use the legacy barriers path instead.\033[0m");
+	}
+#endif
 
 	tests.window_data = *window_data;
 	InitialiseTests(&tests);
@@ -545,15 +555,23 @@ int main(int argc, char *argv[]) {
 
 	int d3d12_suite_total = 0;
 	int d3d12_suite_completed = 0;
+	int d3d12_legacy_total = 0;
+	int d3d12_legacy_completed = 0;
 	int d3d12_backend_total = 0;
 	int d3d12_backend_completed = 0;
 #ifdef ZEST_ENABLE_D3D12
 	if (run_d3d12) {
-		//The suite's device must be destroyed before the backend list starts, as an adapter holds one Zest D3D12 device at a time
+		//The suite's device must be destroyed before the next run starts, as an adapter holds one Zest D3D12 device at a time
 		ZEST_PRINT("");
 		ZEST_PRINT("=== Test suite run: D3D12 suite ===");
 		zest_window_data_t window_data = zest_implsdl2_CreateWindow(50, 50, 1280, 768, 0, "D3D12 Tests");
 		d3d12_suite_completed = RunSuite(zest_platform_d3d12, &window_data, NULL, 0, ZEST_FALSE, &d3d12_suite_total);
+		SDL_DestroyWindow((SDL_Window *)window_data.window_handle);
+
+		ZEST_PRINT("");
+		ZEST_PRINT("=== Test suite run: D3D12 legacy barriers ===");
+		window_data = zest_implsdl2_CreateWindow(50, 50, 1280, 768, 0, "D3D12 Legacy Barriers Tests");
+		d3d12_legacy_completed = RunSuite(zest_platform_d3d12, &window_data, NULL, 0, ZEST_TRUE, &d3d12_legacy_total);
 		SDL_DestroyWindow((SDL_Window *)window_data.window_handle);
 
 		ZEST_PRINT("");
@@ -569,6 +587,7 @@ int main(int argc, char *argv[]) {
 	}
 	if (run_d3d12) {
 		ZEST_PRINT("%sD3D12 suite: %i / %i\033[0m", d3d12_suite_completed < d3d12_suite_total ? "\033[31m" : "\033[32m", d3d12_suite_completed, d3d12_suite_total);
+		ZEST_PRINT("%sD3D12 legacy barriers: %i / %i\033[0m", d3d12_legacy_completed < d3d12_legacy_total ? "\033[31m" : "\033[32m", d3d12_legacy_completed, d3d12_legacy_total);
 		ZEST_PRINT("%sD3D12 backend: %i / %i\033[0m", d3d12_backend_completed < d3d12_backend_total ? "\033[31m" : "\033[32m", d3d12_backend_completed, d3d12_backend_total);
 	}
 #ifdef ZEST_ENABLE_METAL
@@ -579,6 +598,6 @@ int main(int argc, char *argv[]) {
 	}
 #endif
 
-	return (dynamic_completed == dynamic_total && legacy_completed == legacy_total && d3d12_suite_completed == d3d12_suite_total && d3d12_backend_completed == d3d12_backend_total
+	return (dynamic_completed == dynamic_total && legacy_completed == legacy_total && d3d12_suite_completed == d3d12_suite_total && d3d12_legacy_completed == d3d12_legacy_total && d3d12_backend_completed == d3d12_backend_total
 		&& metal_counts.suite_passed == metal_counts.suite_total && metal_counts.backend_passed == metal_counts.backend_total) ? 0 : 1;
 }

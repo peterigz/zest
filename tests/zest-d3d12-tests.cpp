@@ -92,7 +92,7 @@ int test_d3d12_minimum_spec(void) {
 	support = minimum_support(); support.resource_binding_tier = D3D12_RESOURCE_BINDING_TIER_2;
 	failed |= zest__dx_meets_minimum_spec(&support, &missing) || strcmp(missing, "resource binding tier 3") != 0;
 	support = minimum_support(); support.enhanced_barriers = ZEST_FALSE;
-	failed |= zest__dx_meets_minimum_spec(&support, &missing) || strcmp(missing, "enhanced barriers") != 0;
+	failed |= !zest__dx_meets_minimum_spec(&support, &missing);
 	support = minimum_support(); support.inverted_viewport_height = ZEST_FALSE;
 	failed |= zest__dx_meets_minimum_spec(&support, &missing) || strcmp(missing, "inverted viewport height") != 0;
 	return failed;
@@ -1149,6 +1149,7 @@ int test_d3d12_root_layout_rules(void) {
 	int failed = 0;
 	char error[512] = {};
 	zest_dx_root_layout_t layout;
+	zest_dx_bindless_regions_t regions = test_bindless_regions();
 
 	zest_dx_shader_reflection_t vertex = test_reflection(1);
 	zest_dx_shader_reflection_t pixel = test_reflection(0);
@@ -1167,8 +1168,9 @@ int test_d3d12_root_layout_rules(void) {
 	failed |= !derive_test_layout(&vertex, &pixel, 128, &layout, error, sizeof(error));
 	failed |= layout.push_count != 2 || layout.pushes[0].shader_register != 2 || layout.pushes[0].visibility != D3D12_SHADER_VISIBILITY_VERTEX;
 	failed |= layout.pushes[1].shader_register != 1 || layout.pushes[1].visibility != D3D12_SHADER_VISIBILITY_PIXEL || layout.push_as_cbv != ZEST_TRUE;
-	zest_dx_root_parameters_t parameters = zest__dx_root_parameters(&layout);
+	zest_dx_root_parameters_t parameters = zest__dx_root_parameters(&layout, &regions);
 	failed |= parameters.push_count != 2 || parameters.resource_table != 2 || parameters.sampler_table != 3 || parameters.push_as_cbv != ZEST_TRUE;
+	failed |= parameters.has_storage_buffer_srv || parameters.has_storage_buffer_uav;
 	failed |= !derive_test_layout(&vertex, &pixel, 48, &layout, error, sizeof(error));
 	failed |= layout.push_as_cbv != ZEST_TRUE;
 
@@ -1197,8 +1199,9 @@ int test_d3d12_root_layout_rules(void) {
 			failed = 1;
 		}
 	}
-	parameters = zest__dx_root_parameters(&layout);
+	parameters = zest__dx_root_parameters(&layout, &regions);
 	failed |= parameters.resource_table != 0 || parameters.sampler_table != 1;
+	failed |= !parameters.has_storage_buffer_srv || !parameters.has_storage_buffer_uav;
 
 	//One array two stages declare at the same register is one range
 	vertex = test_reflection(1);
@@ -1207,8 +1210,9 @@ int test_d3d12_root_layout_rules(void) {
 	add_test_resource(&pixel, 3, 2, 101, 0, TEST_UNBOUNDED);
 	failed |= !derive_test_layout(&vertex, &pixel, 128, &layout, error, sizeof(error));
 	failed |= layout.resource_range_count != 1;
-	parameters = zest__dx_root_parameters(&layout);
+	parameters = zest__dx_root_parameters(&layout, &regions);
 	failed |= parameters.resource_table != 0 || parameters.sampler_table != ZEST_INVALID;
+	failed |= parameters.has_storage_buffer_srv || parameters.has_storage_buffer_uav;
 
 	//An unbounded ConstantBuffer<T> array in space 0 is a uniform array, beside the push block
 	pixel = test_reflection(0);
@@ -6277,6 +6281,1505 @@ int test_d3d12_rescue_clears_tracked_state(void) {
 	return failed | finish_device(device);
 }
 
+static zest_device_builder BeginD3D12LegacyTestBuilder(void) {
+	zest_device_builder builder = BeginD3D12TestBuilder();
+	zest_DeviceBuilderForceLegacyBarriers(builder);
+	return builder;
+}
+
+static zest_device create_windowed_legacy_test_device(D3D12TestWindow *window) {
+	return zest_implsdl2_CreateD3D12Device(&window->window_data,
+		D3D12TestFlags() | zest_device_init_flag_force_legacy_barriers | (d3d12_use_warp ? zest_device_init_flag_use_warp : 0));
+}
+
+int test_d3d12_legacy_minimum_spec_and_init(void) {
+	const char *missing = NULL;
+	zest_dx_feature_support_t support = minimum_support();
+	support.enhanced_barriers = ZEST_FALSE;
+	int failed = !zest__dx_meets_minimum_spec(&support, &missing);
+
+	zest_device legacy_device = zest_EndDeviceBuilder(BeginD3D12LegacyTestBuilder());
+	if (!legacy_device) return 1;
+	failed |= !zest__using_legacy_barriers(legacy_device);
+	failed |= legacy_device->transient_buffer_alignment != 65536;
+	failed |= legacy_device->platform->create_buffer_backend == NULL;
+	failed |= legacy_device->platform->bind_buffer_arena == NULL;
+	failed |= finish_device(legacy_device);
+
+	zest_device normal_device = zest_EndDeviceBuilder(BeginD3D12TestBuilder());
+	if (!normal_device) return 1;
+	if (ZEST_DX_BACKEND(device, normal_device)->support.enhanced_barriers) {
+		failed |= zest__using_legacy_barriers(normal_device) != ZEST_FALSE;
+		failed |= normal_device->transient_buffer_alignment != 256;
+		failed |= normal_device->platform->create_buffer_backend != NULL;
+		failed |= normal_device->platform->bind_buffer_arena != NULL;
+	}
+	return failed | finish_device(normal_device);
+}
+
+int test_d3d12_legacy_state_table(void) {
+	const D3D12_RESOURCE_STATES all_shader_read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+	int failed = 0;
+
+	//Undefined and preinitialized map to COMMON on every queue
+	failed |= zest__dx_legacy_image_state(zest_image_layout_undefined, zest_access_none, zest_queue_graphics) != D3D12_RESOURCE_STATE_COMMON;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_undefined, zest_access_none, zest_queue_compute) != D3D12_RESOURCE_STATE_COMMON;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_undefined, zest_access_none, zest_queue_transfer) != D3D12_RESOURCE_STATE_COMMON;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_preinitialized, zest_access_none, zest_queue_graphics) != D3D12_RESOURCE_STATE_COMMON;
+
+	//Copy queue keeps textures in COMMON (implicit promotion on copy, decay back to COMMON on submit)
+	failed |= zest__dx_legacy_image_state(zest_image_layout_transfer_src_optimal, zest_access_transfer_read_bit, zest_queue_transfer) != D3D12_RESOURCE_STATE_COMMON;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_transfer_dst_optimal, zest_access_transfer_write_bit, zest_queue_transfer) != D3D12_RESOURCE_STATE_COMMON;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_shader_read_only_optimal, zest_access_shader_read_bit, zest_queue_transfer) != D3D12_RESOURCE_STATE_COMMON;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_color_attachment_optimal, zest_access_color_attachment_write_bit, zest_queue_transfer) != D3D12_RESOURCE_STATE_COMMON;
+
+	//General layout switches between UAV (writes) and shader read (reads only)
+	failed |= zest__dx_legacy_image_state(zest_image_layout_general, zest_access_shader_write_bit, zest_queue_graphics) != D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_general, zest_access_shader_write_bit, zest_queue_compute) != D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_general, zest_access_shader_read_bit, zest_queue_graphics) != all_shader_read;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_general, zest_access_shader_read_bit, zest_queue_compute) != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+	//Color, depth, shader read, transfer and present layouts
+	failed |= zest__dx_legacy_image_state(zest_image_layout_color_attachment_optimal, zest_access_color_attachment_write_bit, zest_queue_graphics) != D3D12_RESOURCE_STATE_RENDER_TARGET;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_depth_stencil_attachment_optimal, zest_access_depth_stencil_attachment_write_bit, zest_queue_graphics) != D3D12_RESOURCE_STATE_DEPTH_WRITE;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_depth_attachment_optimal, zest_access_depth_stencil_attachment_write_bit, zest_queue_graphics) != D3D12_RESOURCE_STATE_DEPTH_WRITE;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_stencil_attachment_optimal, zest_access_depth_stencil_attachment_write_bit, zest_queue_graphics) != D3D12_RESOURCE_STATE_DEPTH_WRITE;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_depth_read_only_stencil_attachment_optimal, zest_access_depth_stencil_attachment_write_bit, zest_queue_graphics) != D3D12_RESOURCE_STATE_DEPTH_WRITE;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_depth_attachment_stencil_read_only_optimal, zest_access_depth_stencil_attachment_write_bit, zest_queue_graphics) != D3D12_RESOURCE_STATE_DEPTH_WRITE;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_depth_stencil_read_only_optimal, zest_access_depth_stencil_attachment_read_bit, zest_queue_graphics) != D3D12_RESOURCE_STATE_DEPTH_READ;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_depth_stencil_read_only_optimal, zest_access_depth_stencil_attachment_read_bit | zest_access_shader_read_bit, zest_queue_graphics) != (D3D12_RESOURCE_STATE_DEPTH_READ | all_shader_read);
+	failed |= zest__dx_legacy_image_state(zest_image_layout_depth_read_only_optimal, zest_access_shader_read_bit, zest_queue_compute) != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_stencil_read_only_optimal, zest_access_depth_stencil_attachment_read_bit, zest_queue_graphics) != D3D12_RESOURCE_STATE_DEPTH_READ;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_shader_read_only_optimal, zest_access_shader_read_bit, zest_queue_graphics) != all_shader_read;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_shader_read_only_optimal, zest_access_shader_read_bit, zest_queue_compute) != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_attachment_optimal, zest_access_depth_stencil_attachment_write_bit, zest_queue_graphics) != D3D12_RESOURCE_STATE_DEPTH_WRITE;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_attachment_optimal, zest_access_color_attachment_write_bit, zest_queue_graphics) != D3D12_RESOURCE_STATE_RENDER_TARGET;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_read_only_optimal, zest_access_depth_stencil_attachment_read_bit, zest_queue_graphics) != D3D12_RESOURCE_STATE_DEPTH_READ;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_read_only_optimal, zest_access_depth_stencil_attachment_read_bit | zest_access_shader_read_bit, zest_queue_graphics) != (D3D12_RESOURCE_STATE_DEPTH_READ | all_shader_read);
+	failed |= zest__dx_legacy_image_state(zest_image_layout_read_only_optimal, zest_access_depth_stencil_attachment_read_bit, zest_queue_compute) != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_read_only_optimal, zest_access_shader_read_bit, zest_queue_graphics) != all_shader_read;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_transfer_src_optimal, zest_access_transfer_read_bit, zest_queue_graphics) != D3D12_RESOURCE_STATE_COPY_SOURCE;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_transfer_dst_optimal, zest_access_transfer_write_bit, zest_queue_graphics) != D3D12_RESOURCE_STATE_COPY_DEST;
+	failed |= zest__dx_legacy_image_state(zest_image_layout_present, zest_access_none, zest_queue_graphics) != D3D12_RESOURCE_STATE_PRESENT;
+
+	//Queue compatibility checks
+	failed |= !zest__dx_legacy_state_fits_queue(D3D12_RESOURCE_STATE_COMMON, zest_queue_transfer);
+	failed |= zest__dx_legacy_state_fits_queue(D3D12_RESOURCE_STATE_COPY_SOURCE, zest_queue_transfer);
+	failed |= zest__dx_legacy_state_fits_queue(D3D12_RESOURCE_STATE_COPY_DEST, zest_queue_transfer);
+	failed |= zest__dx_legacy_state_fits_queue(D3D12_RESOURCE_STATE_RENDER_TARGET, zest_queue_transfer);
+	failed |= zest__dx_legacy_state_fits_queue(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, zest_queue_transfer);
+	failed |= zest__dx_legacy_state_fits_queue(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, zest_queue_transfer);
+
+	failed |= !zest__dx_legacy_state_fits_queue(D3D12_RESOURCE_STATE_COMMON, zest_queue_compute);
+	failed |= !zest__dx_legacy_state_fits_queue(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, zest_queue_compute);
+	failed |= !zest__dx_legacy_state_fits_queue(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, zest_queue_compute);
+	failed |= !zest__dx_legacy_state_fits_queue(D3D12_RESOURCE_STATE_COPY_SOURCE, zest_queue_compute);
+	failed |= !zest__dx_legacy_state_fits_queue(D3D12_RESOURCE_STATE_COPY_DEST, zest_queue_compute);
+	failed |= zest__dx_legacy_state_fits_queue(D3D12_RESOURCE_STATE_RENDER_TARGET, zest_queue_compute);
+	failed |= zest__dx_legacy_state_fits_queue(D3D12_RESOURCE_STATE_DEPTH_WRITE, zest_queue_compute);
+	failed |= zest__dx_legacy_state_fits_queue(D3D12_RESOURCE_STATE_DEPTH_READ, zest_queue_compute);
+	failed |= zest__dx_legacy_state_fits_queue(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, zest_queue_compute);
+	failed |= zest__dx_legacy_state_fits_queue(all_shader_read, zest_queue_compute);
+	failed |= zest__dx_legacy_state_fits_queue(D3D12_RESOURCE_STATE_INDEX_BUFFER, zest_queue_compute);
+	failed |= zest__dx_legacy_state_fits_queue(D3D12_RESOURCE_STATE_RESOLVE_DEST, zest_queue_compute);
+	failed |= zest__dx_legacy_state_fits_queue(D3D12_RESOURCE_STATE_RESOLVE_SOURCE, zest_queue_compute);
+
+	failed |= !zest__dx_legacy_state_fits_queue(D3D12_RESOURCE_STATE_RENDER_TARGET, zest_queue_graphics);
+	failed |= !zest__dx_legacy_state_fits_queue(D3D12_RESOURCE_STATE_DEPTH_WRITE, zest_queue_graphics);
+	failed |= !zest__dx_legacy_state_fits_queue(all_shader_read, zest_queue_graphics);
+	return failed;
+}
+
+int test_d3d12_legacy_buffer_slabs_and_reset(void) {
+	zest_device device = zest_EndDeviceBuilder(BeginD3D12LegacyTestBuilder());
+	if (!device) return 1;
+	int failed = !zest__using_legacy_barriers(device);
+	int baseline_allocations = device->memory_allocation_count;
+
+	//Allocate 70 small buffers to span at least two 4 MB slabs (64 slots per slab)
+	const int small_count = 70;
+	zest_buffer small_buffers[70] = {};
+	zest_buffer_info_t upload_info = zest_CreateBufferInfo(zest_buffer_type_storage, zest_memory_usage_cpu_to_gpu);
+	for (int index = 0; index != small_count; ++index) {
+		small_buffers[index] = zest_CreateBuffer(device, 1024, &upload_info);
+		if (!small_buffers[index]) {
+			failed = 1;
+			break;
+		}
+		zest_dx_buffer_backend_t *backend = (zest_dx_buffer_backend_t *)small_buffers[index]->backend;
+		failed |= backend == NULL || backend->slab_index == ZEST_INVALID;
+		fill_words(small_buffers[index], (zest_uint)(index * 17 + 5));
+	}
+	for (int index = 0; index != small_count && !failed; ++index) {
+		const zest_uint *words = (const zest_uint *)zest_BufferData(small_buffers[index]);
+		zest_uint seed = (zest_uint)(index * 17 + 5);
+		for (zest_uint word = 0; word != small_buffers[index]->size / 4; ++word) {
+			if (words[word] != seed + word * 2654435761u) {
+				failed = 1;
+				break;
+			}
+		}
+	}
+	failed |= device->memory_allocation_count < baseline_allocations + 2;
+
+	//A >= 4 MB buffer takes the committed resource path directly
+	const zest_size large_size = ZEST_DX_LEGACY_DEDICATED_THRESHOLD + 4096;
+	zest_buffer large_buffer = zest_CreateBuffer(device, large_size, &upload_info);
+	failed |= large_buffer == NULL;
+	if (large_buffer) {
+		zest_dx_buffer_backend_t *large_backend = (zest_dx_buffer_backend_t *)large_buffer->backend;
+		failed |= large_backend == NULL || large_backend->slab_index != ZEST_INVALID;
+		zest_uint *words = (zest_uint *)zest_BufferData(large_buffer);
+		words[0] = 0xCAFEBABEu;
+		words[(large_size / 4) - 1] = 0xDEADBEEFu;
+		failed |= words[0] != 0xCAFEBABEu || words[(large_size / 4) - 1] != 0xDEADBEEFu;
+	}
+
+	//Resize a host-visible buffer across slab slot counts and into a committed buffer
+	zest_buffer grow_host = zest_CreateBuffer(device, 1024, &upload_info);
+	failed |= grow_host == NULL;
+	if (grow_host) {
+		fill_words(grow_host, 0x7777u);
+		failed |= !zest_ResizeBuffer(&grow_host, 128 * 1024);
+		const zest_uint *words = (const zest_uint *)zest_BufferData(grow_host);
+		for (zest_uint word = 0; word != 256; ++word) failed |= words[word] != 0x7777u + word * 2654435761u;
+		failed |= !zest_ResizeBuffer(&grow_host, ZEST_DX_LEGACY_DEDICATED_THRESHOLD + 65536);
+		zest_dx_buffer_backend_t *grown_backend = (zest_dx_buffer_backend_t *)grow_host->backend;
+		failed |= grown_backend == NULL || grown_backend->slab_index != ZEST_INVALID;
+		words = (const zest_uint *)zest_BufferData(grow_host);
+		for (zest_uint word = 0; word != 256; ++word) failed |= words[word] != 0x7777u + word * 2654435761u;
+		zest_FreeBufferNow(grow_host);
+	}
+
+	//Resize a device-local buffer and confirm GPU copies still land in it
+	zest_buffer_info_t device_info = zest_CreateBufferInfo(zest_buffer_type_storage, zest_memory_usage_gpu_only);
+	zest_buffer_info_t readback_info = zest_CreateBufferInfo(zest_buffer_type_staging, zest_memory_usage_gpu_to_cpu);
+	zest_buffer grow_gpu = zest_CreateBuffer(device, 4096, &device_info);
+	zest_buffer copy_source = zest_CreateBuffer(device, 16384, &upload_info);
+	zest_buffer copy_readback = zest_CreateBuffer(device, 16384, &readback_info);
+	failed |= !grow_gpu || !copy_source || !copy_readback;
+	if (grow_gpu && copy_source && copy_readback) {
+		failed |= !zest_ResizeBuffer(&grow_gpu, 16384);
+		fill_words(copy_source, 0x9191u);
+		memset(zest_BufferData(copy_readback), 0, 16384);
+		zest_queue queue = zest_imm_BeginCommandBuffer(device, zest_queue_graphics);
+		failed |= queue == NULL || !zest_imm_CopyBuffer(queue, copy_source, grow_gpu, 16384);
+		failed |= !zest_imm_CopyBuffer(queue, grow_gpu, copy_readback, 16384);
+		failed |= !zest_imm_EndCommandBuffer(queue);
+		failed |= memcmp(zest_BufferData(copy_source), zest_BufferData(copy_readback), 16384) != 0;
+	}
+	if (grow_gpu) zest_FreeBufferNow(grow_gpu);
+	if (copy_source) zest_FreeBufferNow(copy_source);
+	if (copy_readback) zest_FreeBufferNow(copy_readback);
+
+	//Free all small buffers except small_buffers[0] and large_buffer, which stay leaked across zest_ResetDevice
+	for (int index = 1; index != small_count; ++index) {
+		if (small_buffers[index]) zest_FreeBufferNow(small_buffers[index]);
+	}
+	zest_ResetDevice(device);
+	failed |= zest_GetValidationErrorCount(device) != 0;
+	failed |= zest__dx_last_device_release_count() != 0;
+	failed |= !zest__using_legacy_barriers(device);
+	failed |= device->transient_buffer_alignment != 65536;
+
+	//After reset, allocate and copy again, then intentionally leave one slab buffer and one dedicated buffer unfreed for zest_DestroyDevice
+	zest_buffer post_source = zest_CreateBuffer(device, 4096, &upload_info);
+	zest_buffer post_middle = zest_CreateBuffer(device, 4096, &device_info);
+	zest_buffer post_dest = zest_CreateBuffer(device, 4096, &readback_info);
+	zest_buffer leaked_dedicated = zest_CreateDedicatedStagingBuffer(device, 4096, NULL);
+	failed |= !post_source || !post_middle || !post_dest || !leaked_dedicated;
+	if (post_source && post_middle && post_dest) {
+		fill_words(post_source, 0x3333u);
+		failed |= run_buffer_copy_on_queue(device, zest_queue_graphics, post_source, post_middle, post_dest);
+	}
+	if (post_middle) zest_FreeBufferNow(post_middle);
+	if (post_dest) zest_FreeBufferNow(post_dest);
+	//post_source (slab) and leaked_dedicated (dedicated) remain unfreed; finish_device checks 0 COM ref leaks
+	return failed | finish_device(device);
+}
+
+typedef struct d3d12_legacy_compute_chain_t {
+	zest_compute write_float;
+	zest_compute verify_srv;
+	zest_compute stride_check;
+	zest_uint write_float_index;
+	zest_uint verify_srv_index;
+	zest_uint uav_data_index;
+	zest_uint uav_result_index;
+	zest_uint word_count;
+	zest_uint seed;
+} d3d12_legacy_compute_chain_t;
+
+typedef struct d3d12_legacy_stride_push_t {
+	zest_uint buffer_index;
+	zest_uint result_index;
+	zest_uint word_count;
+	zest_uint seed;
+	zest_uint mode;
+} d3d12_legacy_stride_push_t;
+
+static void legacy_write_float_task(const zest_command_list command_list, void *user_data) {
+	d3d12_legacy_compute_chain_t *chain = (d3d12_legacy_compute_chain_t *)user_data;
+	TestPushConstants push = {};
+	push.index1 = (int)chain->write_float_index;
+	push.index2 = (int)chain->verify_srv_index;
+	zest_cmd_BindComputePipeline(command_list, chain->write_float);
+	zest_cmd_SendPushConstants(command_list, &push, sizeof(push));
+	zest_cmd_DispatchCompute(command_list, 8, 1, 1);
+}
+
+static void legacy_verify_srv_task(const zest_command_list command_list, void *user_data) {
+	d3d12_legacy_compute_chain_t *chain = (d3d12_legacy_compute_chain_t *)user_data;
+	TestPushConstants push = {};
+	push.index1 = (int)chain->write_float_index;
+	push.index2 = (int)chain->verify_srv_index;
+	zest_cmd_BindComputePipeline(command_list, chain->verify_srv);
+	zest_cmd_SendPushConstants(command_list, &push, sizeof(push));
+	zest_cmd_DispatchCompute(command_list, 8, 1, 1);
+}
+
+static void legacy_write_uav_task(const zest_command_list command_list, void *user_data) {
+	d3d12_legacy_compute_chain_t *chain = (d3d12_legacy_compute_chain_t *)user_data;
+	d3d12_legacy_stride_push_t push = { chain->uav_data_index, chain->uav_result_index, chain->word_count, chain->seed, 0 };
+	zest_cmd_BindComputePipeline(command_list, chain->stride_check);
+	zest_cmd_SendPushConstants(command_list, &push, sizeof(push));
+	zest_cmd_DispatchCompute(command_list, (chain->word_count + 63) / 64, 1, 1);
+}
+
+static void legacy_verify_uav_task(const zest_command_list command_list, void *user_data) {
+	d3d12_legacy_compute_chain_t *chain = (d3d12_legacy_compute_chain_t *)user_data;
+	d3d12_legacy_stride_push_t push = { chain->uav_data_index, chain->uav_result_index, chain->word_count, chain->seed, 1 };
+	zest_cmd_BindComputePipeline(command_list, chain->stride_check);
+	zest_cmd_SendPushConstants(command_list, &push, sizeof(push));
+	zest_cmd_DispatchCompute(command_list, (chain->word_count + 63) / 64, 1, 1);
+}
+
+int test_d3d12_legacy_compute_srv_and_uav_inputs(void) {
+	zest_device device = zest_EndDeviceBuilder(BeginD3D12LegacyTestBuilder());
+	if (!device) return 1;
+	zest_create_context_info_t info = zest_CreateContextInfo();
+	zest_context context = zest_CreateHeadlessContext(device, &info);
+	zest_shader_handle write_shader = zest_CreateShaderFromFile(device, D3D12_HLSL_SHADER_PATH "buffer_write.comp.hlsl", "legacy_buffer_write", zest_compute_shader, NULL, ZEST_TRUE);
+	zest_shader_handle verify_shader = zest_CreateShaderFromFile(device, D3D12_HLSL_SHADER_PATH "buffer_verify.comp.hlsl", "legacy_buffer_verify", zest_compute_shader, NULL, ZEST_TRUE);
+	zest_shader_handle stride_shader = zest_CreateShaderFromFile(device, D3D12_HLSL_SHADER_PATH "stride_check.comp.hlsl", "legacy_stride_check", zest_compute_shader, NULL, ZEST_TRUE);
+	zest_compute_handle write_handle = zest_CreateCompute(device, "Legacy Write Float", write_shader);
+	zest_compute_handle verify_handle = zest_CreateCompute(device, "Legacy Verify SRV", verify_shader);
+	zest_compute_handle stride_handle = zest_CreateCompute(device, "Legacy Stride Check", stride_shader);
+
+	zest_buffer_info_t device_storage = zest_CreateBufferInfo(zest_buffer_type_storage, zest_memory_usage_gpu_only);
+	zest_buffer_info_t readback_storage = zest_CreateBufferInfo(zest_buffer_type_storage, zest_memory_usage_gpu_to_cpu);
+	zest_buffer write_float_buffer = zest_CreateBuffer(device, 64 * 16, &device_storage);
+	zest_buffer verify_srv_buffer = zest_CreateBuffer(device, 64, &readback_storage);
+	zest_buffer uav_data_buffer = zest_CreateBuffer(device, 256 * 4, &device_storage);
+	zest_buffer uav_result_buffer = zest_CreateBuffer(device, 64, &readback_storage);
+
+	d3d12_legacy_compute_chain_t chain = {};
+	chain.write_float = write_handle.value ? zest_GetCompute(write_handle) : NULL;
+	chain.verify_srv = verify_handle.value ? zest_GetCompute(verify_handle) : NULL;
+	chain.stride_check = stride_handle.value ? zest_GetCompute(stride_handle) : NULL;
+	chain.word_count = 256;
+	chain.seed = 0x51A0u;
+
+	int failed = !context || !chain.write_float || !chain.verify_srv || !chain.stride_check ||
+		!write_float_buffer || !verify_srv_buffer || !uav_data_buffer || !uav_result_buffer;
+	if (!failed) {
+		//Confirm DXIL reflection disambiguates SRV-reading vs UAV-only compute shaders
+		failed |= !ZEST_DX_BACKEND(compute, chain.verify_srv)->root_parameters.has_storage_buffer_srv;
+		failed |= !ZEST_DX_BACKEND(compute, chain.verify_srv)->root_parameters.has_storage_buffer_uav;
+		failed |= ZEST_DX_BACKEND(compute, chain.stride_check)->root_parameters.has_storage_buffer_srv;
+		failed |= !ZEST_DX_BACKEND(compute, chain.stride_check)->root_parameters.has_storage_buffer_uav;
+
+		memset(zest_BufferData(verify_srv_buffer), 0, verify_srv_buffer->size);
+		memset(zest_BufferData(uav_result_buffer), 0, uav_result_buffer->size);
+		chain.write_float_index = zest_AcquireStorageBufferIndex(device, write_float_buffer);
+		chain.verify_srv_index = zest_AcquireStorageBufferIndex(device, verify_srv_buffer);
+		chain.uav_data_index = zest_AcquireStorageBufferIndex(device, uav_data_buffer);
+		chain.uav_result_index = zest_AcquireStorageBufferIndex(device, uav_result_buffer);
+
+		if (zest_BeginCommandGraph(context, "Legacy Compute SRV And UAV")) {
+			zest_resource_node write_node = zest_ImportBufferResource("Write Float Buffer", write_float_buffer, 0);
+			zest_resource_node verify_node = zest_ImportBufferResource("Verify SRV Buffer", verify_srv_buffer, 0);
+			zest_resource_node uav_data_node = zest_ImportBufferResource("UAV Data Buffer", uav_data_buffer, 0);
+			zest_resource_node uav_result_node = zest_ImportBufferResource("UAV Result Buffer", uav_result_buffer, 0);
+			zest_buffer_resource_info_t dummy_info = {};
+			dummy_info.size = 256;
+			zest_resource_node dummy_node = zest_AddTransientBufferResource("Empty Pass Dummy", &dummy_info);
+			zest_FlagResourceAsEssential(dummy_node);
+
+			//Pass 1 writes float4s; Pass 2 reads them through an SRV (ByteAddressBuffer)
+			zest_BeginComputePass("Write Float");
+			zest_ConnectOutput(write_node);
+			zest_SetPassTask(legacy_write_float_task, &chain);
+			zest_EndPass();
+
+			zest_BeginComputePass("Verify SRV Input");
+			zest_ConnectInput(write_node);
+			zest_ConnectOutput(verify_node);
+			zest_SetPassTask(legacy_verify_srv_task, &chain);
+			zest_EndPass();
+
+			//Pass 3 is an empty compute pass with a connected input: pending_compute_inputs must clear on release
+			zest_BeginComputePass("Empty Compute Input Pass");
+			zest_ConnectInput(verify_node);
+			zest_ConnectOutput(dummy_node);
+			zest_SetPassTask(zest_EmptyRenderPass, NULL);
+			zest_EndPass();
+
+			//Pass 4 writes words; Pass 5 reads them through a UAV (RWByteAddressBuffer) as a compute input
+			zest_BeginComputePass("Write UAV Words");
+			zest_ConnectOutput(uav_data_node);
+			zest_SetPassTask(legacy_write_uav_task, &chain);
+			zest_EndPass();
+
+			zest_BeginComputePass("Verify UAV Input");
+			zest_ConnectInput(uav_data_node);
+			zest_ConnectOutput(uav_result_node);
+			zest_SetPassTask(legacy_verify_uav_task, &chain);
+			zest_EndPass();
+
+			zest_frame_graph frame_graph = zest_EndFrameGraph();
+			failed |= frame_graph == NULL || zest_FlushFrameGraphAndWait(frame_graph) != zest_semaphore_status_success;
+			failed |= frame_graph == NULL || zest_GetFrameGraphResult(frame_graph) != zest_fgs_success;
+		} else {
+			failed = 1;
+		}
+		float verified = *(const float *)zest_BufferData(verify_srv_buffer);
+		const zest_uint *uav_result = (const zest_uint *)zest_BufferData(uav_result_buffer);
+		failed |= verified != 1.0f;
+		failed |= uav_result[0] != chain.word_count || uav_result[1] != 0;
+		failed |= zest_GetValidationErrorCount(device) != 0;
+	}
+	if (write_float_buffer) zest_FreeBufferNow(write_float_buffer);
+	if (verify_srv_buffer) zest_FreeBufferNow(verify_srv_buffer);
+	if (uav_data_buffer) zest_FreeBufferNow(uav_data_buffer);
+	if (uav_result_buffer) zest_FreeBufferNow(uav_result_buffer);
+	if (write_handle.value) zest_FreeCompute(write_handle);
+	if (verify_handle.value) zest_FreeCompute(verify_handle);
+	if (stride_handle.value) zest_FreeCompute(stride_handle);
+	if (write_shader.value) zest_FreeShader(write_shader);
+	if (verify_shader.value) zest_FreeShader(verify_shader);
+	if (stride_shader.value) zest_FreeShader(stride_shader);
+	if (context) zest_DestroyContext(context);
+	return failed | finish_device(device);
+}
+
+typedef struct d3d12_legacy_alias_state_t {
+	zest_compute stride_check;
+	VertexDrawResources draw_resources;
+	zest_uint result_a_index;
+	zest_uint result_b_index;
+	zest_uint word_count;
+	zest_uint seed_a;
+	zest_uint seed_b;
+} d3d12_legacy_alias_state_t;
+
+static void legacy_alias_cpu_write_task(const zest_command_list command_list, void *user_data) {
+	d3d12_legacy_alias_state_t *state = (d3d12_legacy_alias_state_t *)user_data;
+	zest_resource_node cpu_buffer = zest_GetPassOutputResource(command_list, "Transient CPU A");
+	zest_uint *words = (zest_uint *)zest_BufferData(cpu_buffer->storage_buffer);
+	for (zest_uint index = 0; index != state->word_count; ++index) words[index] = state->seed_a + index;
+}
+
+static void legacy_alias_copy_a_task(const zest_command_list command_list, void *user_data) {
+	d3d12_legacy_alias_state_t *state = (d3d12_legacy_alias_state_t *)user_data;
+	zest_resource_node cpu_buffer = zest_GetPassInputResource(command_list, "Transient CPU A");
+	zest_resource_node gpu_buffer = zest_GetPassOutputResource(command_list, "Transient GPU A");
+	zest_cmd_CopyBuffer(command_list, cpu_buffer->storage_buffer, gpu_buffer->storage_buffer, state->word_count * 4);
+}
+
+static void legacy_alias_verify_a_task(const zest_command_list command_list, void *user_data) {
+	d3d12_legacy_alias_state_t *state = (d3d12_legacy_alias_state_t *)user_data;
+	zest_resource_node gpu_buffer = zest_GetPassInputResource(command_list, "Transient GPU A");
+	zest_uint buffer_index = zest_GetTransientBufferBindlessIndex(command_list, gpu_buffer);
+	d3d12_legacy_stride_push_t push = { buffer_index, state->result_a_index, state->word_count, state->seed_a, 1 };
+	zest_cmd_BindComputePipeline(command_list, state->stride_check);
+	zest_cmd_SendPushConstants(command_list, &push, sizeof(push));
+	zest_cmd_DispatchCompute(command_list, (state->word_count + 63) / 64, 1, 1);
+}
+
+static void legacy_alias_write_gpu_b_task(const zest_command_list command_list, void *user_data) {
+	d3d12_legacy_alias_state_t *state = (d3d12_legacy_alias_state_t *)user_data;
+	zest_resource_node gpu_buffer = zest_GetPassOutputResource(command_list, "Transient GPU B");
+	zest_uint buffer_index = zest_GetTransientBufferBindlessIndex(command_list, gpu_buffer);
+	d3d12_legacy_stride_push_t push = { buffer_index, state->result_b_index, state->word_count, state->seed_b, 0 };
+	zest_cmd_BindComputePipeline(command_list, state->stride_check);
+	zest_cmd_SendPushConstants(command_list, &push, sizeof(push));
+	zest_cmd_DispatchCompute(command_list, (state->word_count + 63) / 64, 1, 1);
+}
+
+static void legacy_alias_copy_gpu_b_to_cpu_b_task(const zest_command_list command_list, void *user_data) {
+	d3d12_legacy_alias_state_t *state = (d3d12_legacy_alias_state_t *)user_data;
+	zest_resource_node gpu_buffer = zest_GetPassInputResource(command_list, "Transient GPU B");
+	zest_resource_node cpu_buffer = zest_GetPassOutputResource(command_list, "Transient CPU B");
+	zest_cmd_CopyBuffer(command_list, gpu_buffer->storage_buffer, cpu_buffer->storage_buffer, state->word_count * 4);
+}
+
+static void legacy_alias_verify_b_task(const zest_command_list command_list, void *user_data) {
+	d3d12_legacy_alias_state_t *state = (d3d12_legacy_alias_state_t *)user_data;
+	zest_resource_node cpu_buffer = zest_GetPassInputResource(command_list, "Transient CPU B");
+	zest_uint buffer_index = zest_GetTransientBufferBindlessIndex(command_list, cpu_buffer);
+	d3d12_legacy_stride_push_t push = { buffer_index, state->result_b_index, state->word_count, state->seed_b, 1 };
+	zest_cmd_BindComputePipeline(command_list, state->stride_check);
+	zest_cmd_SendPushConstants(command_list, &push, sizeof(push));
+	zest_cmd_DispatchCompute(command_list, (state->word_count + 63) / 64, 1, 1);
+}
+
+static void legacy_alias_copy_index_task(const zest_command_list command_list, void *user_data) {
+	d3d12_legacy_alias_state_t *state = (d3d12_legacy_alias_state_t *)user_data;
+	zest_resource_node index_buffer = zest_GetPassOutputResource(command_list, "Transient Index");
+	zest_cmd_CopyBuffer(command_list, state->draw_resources.index_buffer, index_buffer->storage_buffer, 6 * sizeof(zest_uint));
+}
+
+//Draws through an aliased transient index buffer in the GPU buffer ID3D12Heap so IASetIndexBuffer exercises 926 suppression
+static void legacy_alias_draw_indexed_task(const zest_command_list command_list, void *user_data) {
+	d3d12_legacy_alias_state_t *state = (d3d12_legacy_alias_state_t *)user_data;
+	zest_resource_node index_buffer = zest_GetPassInputResource(command_list, "Transient Index");
+	set_full_viewport(command_list);
+	zest_cmd_BindVertexBuffer(command_list, 0, 1, state->draw_resources.vertex_buffer);
+	zest_cmd_BindIndexBuffer(command_list, index_buffer->storage_buffer);
+	zest_pipeline pipeline = zest_GetPipeline(state->draw_resources.pipeline_template, command_list);
+	if (!pipeline) return;
+	zest_cmd_BindPipeline(command_list, pipeline);
+	float tint[4] = { 1.f, 1.f, 1.f, 1.f };
+	zest_cmd_SendPushConstants(command_list, tint, sizeof(tint));
+	zest_cmd_DrawIndexed(command_list, 6, 1, 0, 0, 0);
+}
+
+int test_d3d12_legacy_transient_aliasing(void) {
+	D3D12TestWindow window;
+	if (!open_test_window(&window, "D3D12 Legacy Transient Aliasing")) {
+		close_test_window(&window);
+		return 1;
+	}
+	zest_device device = create_windowed_legacy_test_device(&window);
+	if (!device) {
+		close_test_window(&window);
+		return 1;
+	}
+	zest_create_context_info_t info = zest_CreateContextInfo();
+	zest_context context = zest_CreateContext(device, &window.window_data, &info);
+	zest_shader_handle stride_shader = zest_CreateShaderFromFile(device, D3D12_HLSL_SHADER_PATH "stride_check.comp.hlsl", "legacy_alias_stride_check", zest_compute_shader, NULL, ZEST_TRUE);
+	zest_compute_handle stride_handle = zest_CreateCompute(device, "Legacy Alias Stride Check", stride_shader);
+	zest_buffer_info_t readback_storage = zest_CreateBufferInfo(zest_buffer_type_storage, zest_memory_usage_gpu_to_cpu);
+	zest_buffer result_a = zest_CreateBuffer(device, 64, &readback_storage);
+	zest_buffer result_b = zest_CreateBuffer(device, 64, &readback_storage);
+
+	d3d12_legacy_alias_state_t state = {};
+	state.stride_check = stride_handle.value ? zest_GetCompute(stride_handle) : NULL;
+	state.word_count = 512;
+	state.seed_a = 0x1000u;
+	state.seed_b = 0x9000u;
+	zest_bool has_draw_resources = create_vertex_draw_resources(device, &state.draw_resources);
+	int failed = !context || !state.stride_check || !has_draw_resources || !result_a || !result_b;
+	if (!failed) {
+		state.result_a_index = zest_AcquireStorageBufferIndex(device, result_a);
+		state.result_b_index = zest_AcquireStorageBufferIndex(device, result_b);
+		memset(zest_BufferData(result_a), 0, result_a->size);
+		memset(zest_BufferData(result_b), 0, result_b->size);
+
+		const int frame_count = ZEST_MAX_FIF * 2;
+		int cached_count = 0;
+		zest_bool gpu_buffers_aliased = ZEST_FALSE;
+		zest_bool cpu_buffers_aliased = ZEST_FALSE;
+		zest_bool images_aliased = ZEST_FALSE;
+
+		for (int frame = 0; frame != frame_count && !failed; ++frame) {
+			SDL_Event event;
+			while (SDL_PollEvent(&event)) {}
+			zest_UpdateDevice(device);
+			if (!zest_BeginFrame(context)) {
+				failed = 1;
+				break;
+			}
+			zest_frame_graph_cache_key_t cache_key = zest_InitialiseCacheKey(context, 0, 0);
+			zest_frame_graph frame_graph = zest_GetCachedFrameGraph(context, &cache_key);
+			cached_count += frame_graph != NULL;
+			if (!frame_graph && zest_BeginFrameGraph(context, "Legacy Transient Aliasing", &cache_key)) {
+				zest_ImportSwapchainResource();
+				zest_image_resource_info_t color_info = { zest_format_r8g8b8a8_unorm };
+				color_info.width = 64;
+				color_info.height = 64;
+				zest_image_resource_info_t depth_info = { zest_format_d32_sfloat };
+				depth_info.width = 64;
+				depth_info.height = 64;
+				zest_buffer_resource_info_t gpu_buffer_info = {};
+				gpu_buffer_info.size = state.word_count * 4;
+				zest_buffer_resource_info_t cpu_buffer_info = {};
+				cpu_buffer_info.size = state.word_count * 4;
+				cpu_buffer_info.usage_hints = zest_resource_usage_hint_cpu_transfer;
+
+				zest_resource_node color_a = zest_AddTransientImageResource("Color A", &color_info);
+				zest_resource_node depth_a = zest_AddTransientImageResource("Depth A", &depth_info);
+				zest_resource_node color_b = zest_AddTransientImageResource("Color B", &color_info);
+				zest_resource_node color_c = zest_AddTransientImageResource("Color C", &color_info);
+				zest_resource_node depth_b = zest_AddTransientImageResource("Depth B", &depth_info);
+				zest_resource_node cpu_a = zest_AddTransientBufferResource("Transient CPU A", &cpu_buffer_info);
+				zest_resource_node gpu_a = zest_AddTransientBufferResource("Transient GPU A", &gpu_buffer_info);
+				zest_resource_node cpu_b = zest_AddTransientBufferResource("Transient CPU B", &cpu_buffer_info);
+				zest_resource_node gpu_b = zest_AddTransientBufferResource("Transient GPU B", &gpu_buffer_info);
+				zest_buffer_resource_info_t index_buffer_info = {};
+				index_buffer_info.size = 6 * sizeof(zest_uint);
+				index_buffer_info.usage_hints = zest_resource_usage_hint_index_buffer;
+				zest_resource_node transient_index = zest_AddTransientBufferResource("Transient Index", &index_buffer_info);
+				zest_resource_node result_a_node = zest_ImportBufferResource("Alias Result A", result_a, 0);
+				zest_resource_node result_b_node = zest_ImportBufferResource("Alias Result B", result_b, 0);
+
+				//Group 1: Color A + Depth A, CPU A -> GPU A -> verify A
+				zest_BeginRenderPass("Render A");
+				zest_ConnectOutput(color_a);
+				zest_ConnectOutput(depth_a);
+				zest_SetPassTask(zest_EmptyRenderPass, NULL);
+				zest_EndPass();
+
+				zest_BeginTransferPass("CPU Write A");
+				zest_ConnectOutput(cpu_a);
+				zest_SetPassTask(legacy_alias_cpu_write_task, &state);
+				zest_EndPass();
+
+				zest_BeginTransferPass("Copy A");
+				zest_ConnectInput(cpu_a);
+				zest_ConnectOutput(gpu_a);
+				zest_SetPassTask(legacy_alias_copy_a_task, &state);
+				zest_EndPass();
+
+				zest_BeginComputePass("Verify A");
+				zest_ConnectInput(gpu_a);
+				zest_ConnectOutput(result_a_node);
+				zest_SetPassTask(legacy_alias_verify_a_task, &state);
+				zest_EndPass();
+
+				//Bridge pass: Color A dies after this, CPU A / GPU A are already dead
+				zest_BeginRenderPass("Render B");
+				zest_ConnectInput(color_a);
+				zest_ConnectInput(result_a_node);
+				zest_ConnectOutput(color_b);
+				zest_SetPassTask(zest_EmptyRenderPass, NULL);
+				zest_EndPass();
+
+				//Group 2: GPU B aliases GPU A; CPU B aliases CPU A (written on GPU so CPU recording never races Copy A)
+				zest_BeginComputePass("Write GPU B");
+				zest_ConnectInput(color_b);
+				zest_ConnectOutput(gpu_b);
+				zest_SetPassTask(legacy_alias_write_gpu_b_task, &state);
+				zest_EndPass();
+
+				zest_BeginTransferPass("Copy GPU B To CPU B");
+				zest_ConnectInput(gpu_b);
+				zest_ConnectOutput(cpu_b);
+				zest_SetPassTask(legacy_alias_copy_gpu_b_to_cpu_b_task, &state);
+				zest_EndPass();
+
+				zest_BeginComputePass("Verify B");
+				zest_ConnectInput(cpu_b);
+				zest_ConnectOutput(result_b_node);
+				zest_SetPassTask(legacy_alias_verify_b_task, &state);
+				zest_EndPass();
+
+				//Transient Index aliases GPU B (and GPU A) in the GPU buffer ID3D12Heap
+				zest_BeginTransferPass("Copy Transient Index");
+				zest_ConnectInput(result_b_node);
+				zest_ConnectOutput(transient_index);
+				zest_SetPassTask(legacy_alias_copy_index_task, &state);
+				zest_EndPass();
+
+				zest_BeginRenderPass("Render C");
+				zest_ConnectInput(color_b);
+				zest_ConnectInput(transient_index);
+				zest_ConnectOutput(color_c);
+				zest_ConnectOutput(depth_b);
+				zest_SetPassTask(legacy_alias_draw_indexed_task, &state);
+				zest_EndPass();
+
+				zest_BeginRenderPass("Present Pass");
+				zest_ConnectInput(color_c);
+				zest_ConnectSwapChainOutput();
+				zest_SetPassTask(zest_EmptyRenderPass, NULL);
+				zest_EndPass();
+
+				frame_graph = zest_EndFrameGraph();
+			}
+			zest_EndFrame(context, frame_graph);
+			failed |= frame_graph == NULL || zest_GetFrameGraphResult(frame_graph) != zest_fgs_success;
+#ifdef ZEST_DEBUGGING
+			if (frame == frame_count - 1 && frame_graph) {
+				zest_frame_graph_transient_report_t reports[8];
+				zest_uint report_count = zest_GetFrameGraphTransientReport(frame_graph, reports, 8);
+				for (zest_uint index = 0; index != report_count; ++index) {
+					if (reports[index].category == ZEST_ARENA_CATEGORY_GPU_BUFFERS && reports[index].peak_watermark < reports[index].unaliased_size) gpu_buffers_aliased = ZEST_TRUE;
+					if (reports[index].category == ZEST_ARENA_CATEGORY_CPU_BUFFERS && reports[index].peak_watermark < reports[index].unaliased_size) cpu_buffers_aliased = ZEST_TRUE;
+					if (reports[index].category >= ZEST_ARENA_CATEGORY_IMAGE_BASE && reports[index].peak_watermark < reports[index].unaliased_size) images_aliased = ZEST_TRUE;
+				}
+			}
+#else
+			gpu_buffers_aliased = ZEST_TRUE;
+			cpu_buffers_aliased = ZEST_TRUE;
+			images_aliased = ZEST_TRUE;
+#endif
+		}
+		zest_WaitForIdleDevice(device);
+		const zest_uint *words_a = (const zest_uint *)zest_BufferData(result_a);
+		const zest_uint *words_b = (const zest_uint *)zest_BufferData(result_b);
+		failed |= cached_count != frame_count - 1;
+		failed |= !gpu_buffers_aliased || !cpu_buffers_aliased || !images_aliased;
+		failed |= words_a[0] != state.word_count * (zest_uint)frame_count || words_a[1] != 0;
+		failed |= words_b[0] != state.word_count * (zest_uint)frame_count || words_b[1] != 0;
+		failed |= zest_GetValidationErrorCount(device) != 0;
+	}
+	free_vertex_draw_resources(&state.draw_resources);
+	if (result_a) zest_FreeBufferNow(result_a);
+	if (result_b) zest_FreeBufferNow(result_b);
+	if (stride_handle.value) zest_FreeCompute(stride_handle);
+	if (stride_shader.value) zest_FreeShader(stride_shader);
+	if (context) zest_DestroyContext(context);
+	failed |= finish_device(device);
+	close_test_window(&window);
+	return failed;
+}
+
+static const char *legacy_sample_texture_hlsl =
+	"cbuffer zest_push : register(b0, space0) {\n"
+	"    uint texture_index;\n"
+	"    uint output_index;\n"
+	"    uint width;\n"
+	"    uint height;\n"
+	"};\n"
+	"Texture2D<float4> zest_textures[] : register(t0, space102);\n"
+	"RWByteAddressBuffer zest_buffers[] : register(u0, space105);\n"
+	"[numthreads(8, 8, 1)]\n"
+	"void main(uint3 thread_id : SV_DispatchThreadID) {\n"
+	"    if (thread_id.x >= width || thread_id.y >= height) return;\n"
+	"    float4 color = zest_textures[NonUniformResourceIndex(texture_index)].Load(int3(thread_id.xy, 0));\n"
+	"    uint r = (uint)(color.r * 255.0 + 0.5);\n"
+	"    uint g = (uint)(color.g * 255.0 + 0.5);\n"
+	"    uint b = (uint)(color.b * 255.0 + 0.5);\n"
+	"    uint a = (uint)(color.a * 255.0 + 0.5);\n"
+	"    uint packed = r | (g << 8) | (b << 16) | (a << 24);\n"
+	"    zest_buffers[NonUniformResourceIndex(output_index)].Store((thread_id.y * width + thread_id.x) * 4, packed);\n"
+	"}\n";
+
+typedef struct d3d12_legacy_sample_task_t {
+	zest_compute compute;
+	zest_uint texture_index;
+	zest_uint output_index;
+	zest_device_queue_type queue_type;
+	int run_count;
+} d3d12_legacy_sample_task_t;
+
+static void legacy_async_sample_task(const zest_command_list command_list, void *user_data) {
+	d3d12_legacy_sample_task_t *task = (d3d12_legacy_sample_task_t *)user_data;
+	task->run_count++;
+	task->queue_type = ZEST_DX_BACKEND(command_list, command_list)->queue_type;
+	zest_uint push[4] = { task->texture_index, task->output_index, 16, 16 };
+	zest_cmd_BindComputePipeline(command_list, task->compute);
+	zest_cmd_SendPushConstants(command_list, push, sizeof(push));
+	zest_cmd_DispatchCompute(command_list, 2, 2, 1);
+}
+
+typedef struct d3d12_legacy_copy_mip_task_t {
+	zest_device_queue_type queue_type;
+	int run_count;
+} d3d12_legacy_copy_mip_task_t;
+
+static void legacy_copy_two_mips_task(const zest_command_list command_list, void *user_data) {
+	d3d12_legacy_copy_mip_task_t *task = (d3d12_legacy_copy_mip_task_t *)user_data;
+	task->run_count++;
+	task->queue_type = ZEST_DX_BACKEND(command_list, command_list)->queue_type;
+	zest_resource_node source = zest_GetPassInputResource(command_list, "Copy Source");
+	zest_resource_node destination = zest_GetPassOutputResource(command_list, "Copy Destination");
+	zest_cmd_CopyImageMip(command_list, source, destination, 0, zest_shader_fragment_stage);
+	zest_cmd_CopyImageMip(command_list, source, destination, 1, zest_shader_fragment_stage);
+}
+
+int test_d3d12_legacy_copy_queue_decay_and_cross_queue(void) {
+	zest_device device = zest_EndDeviceBuilder(BeginD3D12LegacyTestBuilder());
+	if (!device) return 1;
+	zest_create_context_info_t info = zest_CreateContextInfo();
+	zest_context context = zest_CreateHeadlessContext(device, &info);
+	zest_shader_handle shader = zest_CreateShader(device, legacy_sample_texture_hlsl, zest_compute_shader, "legacy_sample_texture", NULL, ZEST_TRUE);
+	zest_compute_handle compute_handle = zest_CreateCompute(device, "Legacy Sample Texture", shader);
+	zest_buffer_info_t readback_info = zest_CreateBufferInfo(zest_buffer_type_storage, zest_memory_usage_gpu_to_cpu);
+	zest_buffer readback_buffer = zest_CreateBuffer(device, 16 * 16 * 4, &readback_info);
+
+	zest_image_info_t texture_info = zest_CreateImageInfo(16, 16);
+	texture_info.format = zest_format_r8g8b8a8_unorm;
+	texture_info.flags = zest_image_preset_texture | zest_image_flag_transfer_src;
+	zest_image_handle texture_handle = zest_CreateImage(device, &texture_info);
+
+	zest_image_info_t mip_source_info = zest_CreateImageInfo(8, 8);
+	mip_source_info.format = zest_format_r8g8b8a8_unorm;
+	mip_source_info.flags = zest_image_preset_texture_mipmaps;
+	mip_source_info.mip_levels = 2;
+	zest_image_handle mip_source_handle = zest_CreateImage(device, &mip_source_info);
+
+	zest_image_info_t mip_dest_info = zest_CreateImageInfo(8, 8);
+	mip_dest_info.format = zest_format_r8g8b8a8_unorm;
+	mip_dest_info.flags = zest_image_preset_texture | zest_image_flag_transfer_src;
+	mip_dest_info.mip_levels = 2;
+	zest_image_handle mip_dest_handle = zest_CreateImage(device, &mip_dest_info);
+
+	zest_image_info_t render_target_info = zest_CreateImageInfo(16, 16);
+	render_target_info.format = zest_format_r8g8b8a8_unorm;
+	render_target_info.flags = zest_image_preset_color_attachment | zest_image_flag_transfer_dst;
+	zest_image_handle render_target_handle = zest_CreateImage(device, &render_target_info);
+
+	int failed = !context || !compute_handle.value || !readback_buffer ||
+		!texture_handle.value || !mip_source_handle.value || !mip_dest_handle.value || !render_target_handle.value;
+	if (!failed) {
+		//Part 1: zest_CopyBitmapToImage leaves single-sampled color texture in COMMON so async Compute can sample it right away
+		zest_image texture = zest_GetImage(texture_handle);
+		zest_uint pixels[16 * 16];
+		for (zest_uint index = 0; index != 16 * 16; ++index) pixels[index] = (index * 2654435761u) | 0xFF000000u;
+		failed |= !zest_CopyBitmapToImage(device, pixels, sizeof(pixels), texture, 16, 16);
+		failed |= ZEST_DX_BACKEND(image, texture)->legacy_state != D3D12_RESOURCE_STATE_COMMON;
+		failed |= zest_ImageRawLayout(texture) != zest_image_layout_shader_read_only_optimal;
+
+		memset(zest_BufferData(readback_buffer), 0, readback_buffer->size);
+		d3d12_legacy_sample_task_t sample_task = {};
+		sample_task.compute = zest_GetCompute(compute_handle);
+		sample_task.texture_index = zest_AcquireSampledImageIndex(device, texture, zest_texture_2d_binding);
+		sample_task.output_index = zest_AcquireStorageBufferIndex(device, readback_buffer);
+
+		if (zest_BeginCommandGraph(context, "Legacy Async Compute Sample")) {
+			zest_resource_node texture_node = zest_ImportImageResource("Uploaded Texture", texture, 0);
+			zest_resource_node output_node = zest_ImportBufferResource("Sample Readback", readback_buffer, 0);
+			//Share Wave 0 with a Transfer pass so Compute runs on the async Compute queue
+			zest_BeginComputePass("Async Sample Compute");
+			zest_ConnectInput(texture_node);
+			zest_ConnectOutput(output_node);
+			zest_SetPassTask(legacy_async_sample_task, &sample_task);
+			zest_EndPass();
+
+			zest_BeginTransferPass("Wave Partner Transfer");
+			zest_DoNotCull();
+			zest_SetPassTask(zest_EmptyRenderPass, NULL);
+			zest_EndPass();
+
+			zest_frame_graph frame_graph = zest_EndFrameGraph();
+			failed |= frame_graph == NULL || zest_FlushFrameGraphAndWait(frame_graph) != zest_semaphore_status_success;
+			failed |= frame_graph == NULL || zest_GetFrameGraphResult(frame_graph) != zest_fgs_success;
+		} else {
+			failed = 1;
+		}
+		failed |= sample_task.run_count != 1 || sample_task.queue_type != zest_queue_compute;
+		failed |= memcmp(zest_BufferData(readback_buffer), pixels, sizeof(pixels)) != 0;
+		failed |= zest_GetValidationErrorCount(device) != 0;
+
+		//Part 2: Copy-queue texture copy decays tracked state back to COMMON so a Direct-queue pass reads it cleanly
+		zest_image mip_source = zest_GetImage(mip_source_handle);
+		zest_image mip_dest = zest_GetImage(mip_dest_handle);
+		zest_uint small_pixels[8 * 8];
+		for (zest_uint index = 0; index != 8 * 8; ++index) small_pixels[index] = ((index * 1103515245u) & 0x00FFFFFFu) | 0xFF000000u;
+		failed |= !zest_CopyBitmapToImage(device, small_pixels, sizeof(small_pixels), mip_source, 8, 8);
+		failed |= ZEST_DX_BACKEND(image, mip_source)->legacy_state != D3D12_RESOURCE_STATE_COMMON;
+		failed |= ZEST_DX_BACKEND(image, mip_dest)->legacy_state != D3D12_RESOURCE_STATE_COMMON;
+
+		d3d12_legacy_copy_mip_task_t copy_task = {};
+		if (zest_BeginCommandGraph(context, "Legacy Copy Decay To Direct")) {
+			zest_image_resource_info_t target_info = { zest_format_r8g8b8a8_unorm };
+			target_info.width = 16;
+			target_info.height = 16;
+			zest_resource_node side_target = zest_AddTransientImageResource("Side Target", &target_info);
+			zest_resource_node final_target = zest_AddTransientImageResource("Final Target", &target_info);
+			zest_FlagResourceAsEssential(side_target);
+			zest_FlagResourceAsEssential(final_target);
+			zest_resource_node source_node = zest_ImportImageResource("Copy Source", mip_source, 0);
+			zest_resource_node destination_node = zest_ImportImageResource("Copy Destination", mip_dest, 0);
+
+			//Render pass + Transfer pass share Wave 0 so Transfer runs on the Copy queue
+			zest_BeginRenderPass("Wave 0 Side Render");
+			zest_ConnectOutput(side_target);
+			zest_SetPassTask(zest_EmptyRenderPass, NULL);
+			zest_EndPass();
+
+			zest_BeginTransferPass("Copy Queue Mip Copy");
+			zest_ConnectInput(source_node);
+			zest_ConnectOutput(destination_node);
+			zest_SetPassTask(legacy_copy_two_mips_task, &copy_task);
+			zest_EndPass();
+
+			//Wave 1 on Direct queue reads Copy Destination directly from COMMON
+			zest_BeginRenderPass("Direct Queue Read");
+			zest_ConnectInput(destination_node);
+			zest_ConnectOutput(final_target);
+			zest_SetPassTask(zest_EmptyRenderPass, NULL);
+			zest_EndPass();
+
+			zest_frame_graph frame_graph = zest_EndFrameGraph();
+			failed |= frame_graph == NULL || zest_FlushFrameGraphAndWait(frame_graph) != zest_semaphore_status_success;
+			failed |= frame_graph == NULL || zest_GetFrameGraphResult(frame_graph) != zest_fgs_success;
+		} else {
+			failed = 1;
+		}
+		failed |= copy_task.run_count != 1 || copy_task.queue_type != zest_queue_transfer;
+		for (zest_uint mip = 0; mip != 2; ++mip) {
+			zest_uint mip_size = 8 >> mip;
+			zest_uint source_mip[8 * 8] = {};
+			zest_uint destination_mip[8 * 8] = {};
+			failed |= !zest__dx_read_subresource_legacy(device, mip_source, mip, 0, source_mip);
+			failed |= !zest__dx_read_subresource_legacy(device, mip_dest, mip, 0, destination_mip);
+			failed |= memcmp(source_mip, destination_mip, mip_size * mip_size * sizeof(zest_uint)) != 0;
+		}
+		failed |= zest_GetValidationErrorCount(device) != 0;
+
+		//Part 3: Copy-queue first use on an image left in RENDER_TARGET is reported and skipped cleanly
+		zest_image render_target_image = zest_GetImage(render_target_handle);
+		zest_queue queue = zest_imm_BeginCommandBuffer(device, zest_queue_graphics);
+		failed |= queue == NULL || !zest_imm_TransitionImage(queue, render_target_image, zest_resource_state_render_target, 0, 1, 0, 1);
+		failed |= !zest_imm_EndCommandBuffer(queue);
+		failed |= ZEST_DX_BACKEND(image, render_target_image)->legacy_state != D3D12_RESOURCE_STATE_RENDER_TARGET;
+
+		zest_frame_graph report_graph = NULL;
+		if (zest_BeginCommandGraph(context, "Legacy Copy Queue First Use Report")) {
+			zest_image_resource_info_t target_info = { zest_format_r8g8b8a8_unorm };
+			target_info.width = 16;
+			target_info.height = 16;
+			zest_resource_node target = zest_AddTransientImageResource("Legacy Copy Target", &target_info);
+			zest_FlagResourceAsEssential(target);
+			zest_resource_node imported = zest_ImportImageResource("Legacy RT Image", render_target_image, 0);
+
+			zest_BeginRenderPass("Legacy Copy Render");
+			zest_ConnectOutput(target);
+			zest_SetPassTask(zest_EmptyRenderPass, NULL);
+			zest_EndPass();
+
+			zest_BeginTransferPass("Legacy Copy Transfer");
+			zest_ConnectOutput(imported);
+			zest_SetPassTask(zest_EmptyRenderPass, NULL);
+			zest_EndPass();
+
+			report_graph = zest_EndFrameGraph();
+		}
+		failed |= report_graph == NULL || zest_FlushFrameGraphAndWait(report_graph) != zest_semaphore_status_success;
+		failed |= report_graph == NULL || zest_GetFrameGraphResult(report_graph) != zest_fgs_success;
+		zest_bool transfer_on_copy_queue = ZEST_FALSE;
+		for (zest_uint pass_index = 0; report_graph && pass_index != zest_GetFrameGraphFinalPassCount(report_graph); ++pass_index) {
+			const zest_pass_group_t *pass_group = zest_GetFrameGraphFinalPass(report_graph, pass_index);
+			if (strcmp(pass_group->passes[0]->name, "Legacy Copy Transfer") == 0) transfer_on_copy_queue = pass_group->compiled_queue_info.queue_type == zest_queue_transfer;
+		}
+		failed |= !transfer_on_copy_queue;
+		failed |= zest_GetValidationErrorCount(device) != 1;
+		failed |= !validation_error_contains(device, "The image Legacy RT Image was left in a layout the copy queue can't start from");
+		failed |= ZEST_DX_BACKEND(image, render_target_image)->legacy_state != D3D12_RESOURCE_STATE_RENDER_TARGET;
+		zest_ResetValidationErrors(device);
+	}
+	if (readback_buffer) zest_FreeBufferNow(readback_buffer);
+	if (texture_handle.value) zest_FreeImageNow(texture_handle);
+	if (mip_source_handle.value) zest_FreeImageNow(mip_source_handle);
+	if (mip_dest_handle.value) zest_FreeImageNow(mip_dest_handle);
+	if (render_target_handle.value) zest_FreeImageNow(render_target_handle);
+	if (compute_handle.value) zest_FreeCompute(compute_handle);
+	if (shader.value) zest_FreeShader(shader);
+	if (context) zest_DestroyContext(context);
+	return failed | finish_device(device);
+}
+
+static int legacy_mips_match(zest_device device, zest_image image, const int expected[4]) {
+	zest_uint pixels[16 * 16];
+	int failed = 0;
+	for (zest_uint mip = 0; mip != image->info.mip_levels; ++mip) {
+		zest_uint mip_size = 16 >> mip;
+		memset(pixels, 0, sizeof(pixels));
+		failed |= !zest__dx_read_subresource_legacy(device, image, mip, 0, pixels);
+		failed |= !pixels_match(pixels, mip_size * mip_size, expected);
+	}
+	return failed;
+}
+
+static void legacy_profile_upload_task(const zest_command_list command_list, void *user_data) {
+	zest_buffer staging = (zest_buffer)user_data;
+	zest_resource_node upload_buffer = zest_GetPassOutputResource(command_list, "Legacy Profile Upload Buffer");
+	zest_cmd_CopyBuffer(command_list, staging, upload_buffer->storage_buffer, staging->size);
+}
+
+static void legacy_profile_compute_task(const zest_command_list command_list, void *user_data) {
+	int frame = *(int *)user_data;
+	char region_name[ZEST_GPU_PROFILE_NAME_LENGTH];
+	snprintf(region_name, sizeof(region_name), "Legacy Profile Region %d", frame);
+	zest_BeginGPUProfile(command_list, region_name);
+	zest_EndGPUProfile(command_list);
+}
+
+int test_d3d12_legacy_immediate_ops_and_profiler(void) {
+	D3D12TestWindow window;
+	if (!open_test_window(&window, "D3D12 Legacy Immediate Ops And Profiler")) {
+		close_test_window(&window);
+		return 1;
+	}
+	zest_device device = create_windowed_legacy_test_device(&window);
+	if (!device) {
+		close_test_window(&window);
+		return 1;
+	}
+	int failed = !zest__using_legacy_barriers(device);
+
+	//1. imm_CopyBuffer (source -> middle -> destination) and FillBuffer -> UpdateBuffer WAW on Direct, Compute, Copy
+	zest_buffer_info_t upload_info = zest_CreateBufferInfo(zest_buffer_type_staging, zest_memory_usage_cpu_to_gpu);
+	zest_buffer_info_t device_info = zest_CreateBufferInfo(zest_buffer_type_staging, zest_memory_usage_gpu_only);
+	zest_buffer_info_t readback_info = zest_CreateBufferInfo(zest_buffer_type_staging, zest_memory_usage_gpu_to_cpu);
+	zest_buffer source = zest_CreateBuffer(device, 4096, &upload_info);
+	zest_buffer middle = zest_CreateBuffer(device, 4096, &device_info);
+	zest_buffer destination = zest_CreateBuffer(device, 4096, &readback_info);
+	if (source && middle && destination) {
+		fill_words(source, 0x2468u);
+		failed |= run_buffer_copy_on_queue(device, zest_queue_graphics, source, middle, destination);
+		failed |= run_buffer_copy_on_queue(device, zest_queue_compute, source, middle, destination);
+		failed |= run_buffer_copy_on_queue(device, zest_queue_transfer, source, middle, destination);
+
+		const unsigned char update_data[10] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+		failed |= run_fill_then_update_on_queue(device, zest_queue_graphics, destination, update_data);
+		failed |= run_fill_then_update_on_queue(device, zest_queue_compute, destination, update_data);
+		failed |= run_fill_then_update_on_queue(device, zest_queue_transfer, destination, update_data);
+	} else {
+		failed = 1;
+	}
+	if (source) zest_FreeBufferNow(source);
+	if (middle) zest_FreeBufferNow(middle);
+	if (destination) zest_FreeBufferNow(destination);
+
+	//2. imm_BlitImage (full, sub-rect linear, flipped, undefined destination)
+	zest_uint blit_source_pixels[16 * 16];
+	for (zest_uint index = 0; index != 16 * 16; ++index) {
+		blit_source_pixels[index] = blit_quadrant_colours[((index / 16) >= 8 ? 2 : 0) + ((index % 16) >= 8 ? 1 : 0)];
+	}
+	zest_uint grey_pixels[8 * 8];
+	for (zest_uint index = 0; index != 8 * 8; ++index) grey_pixels[index] = 0xFF808080u;
+	zest_image_info_t blit_source_info = zest_CreateImageInfo(16, 16);
+	blit_source_info.format = zest_format_r8g8b8a8_unorm;
+	blit_source_info.flags = zest_image_preset_texture;
+	zest_image_handle blit_source_handle = zest_CreateImageWithPixels(device, blit_source_pixels, sizeof(blit_source_pixels), &blit_source_info);
+	zest_image_info_t blit_destination_info = zest_CreateImageInfo(8, 8);
+	blit_destination_info.format = zest_format_r8g8b8a8_unorm;
+	blit_destination_info.flags = zest_image_preset_color_attachment | zest_image_flag_transfer_dst | zest_image_flag_transfer_src;
+	zest_image_handle blit_destination_handle = zest_CreateImageWithPixels(device, grey_pixels, sizeof(grey_pixels), &blit_destination_info);
+	zest_image_handle blit_fresh_handle = zest_CreateImage(device, &blit_destination_info);
+	if (blit_source_handle.value && blit_destination_handle.value && blit_fresh_handle.value) {
+		zest_image blit_source = zest_GetImage(blit_source_handle);
+		zest_image blit_destination = zest_GetImage(blit_destination_handle);
+		zest_image blit_fresh = zest_GetImage(blit_fresh_handle);
+		zest_uint output_pixels[8 * 8];
+
+		zest_queue queue = zest_imm_BeginCommandBuffer(device, zest_queue_graphics);
+		failed |= !queue || !zest_imm_BlitImage(queue, blit_source, blit_destination, 0, 0, 16, 16, 0, 0, 8, 8, zest_filter_nearest);
+		failed |= !zest_imm_EndCommandBuffer(queue);
+		memset(output_pixels, 0, sizeof(output_pixels));
+		failed |= !zest_CopyImageToBitmap(device, blit_destination, output_pixels);
+		failed |= !quadrants_equal(output_pixels, 8, blit_quadrant_colours);
+
+		const zest_uint flipped_expected[4] = { blit_quadrant_colours[1], blit_quadrant_colours[0], blit_quadrant_colours[3], blit_quadrant_colours[2] };
+		queue = zest_imm_BeginCommandBuffer(device, zest_queue_graphics);
+		failed |= !queue || !zest_imm_BlitImage(queue, blit_source, blit_destination, 0, 0, 16, 16, 8, 0, -8, 8, zest_filter_linear);
+		failed |= !zest_imm_EndCommandBuffer(queue);
+		memset(output_pixels, 0, sizeof(output_pixels));
+		failed |= !zest_CopyImageToBitmap(device, blit_destination, output_pixels);
+		failed |= !quadrants_equal(output_pixels, 8, flipped_expected);
+
+		queue = zest_imm_BeginCommandBuffer(device, zest_queue_graphics);
+		failed |= !queue || !zest_imm_BlitImage(queue, blit_source, blit_fresh, 0, 0, 16, 16, 0, 0, 8, 8, zest_filter_nearest);
+		failed |= !zest_imm_EndCommandBuffer(queue);
+		memset(output_pixels, 0, sizeof(output_pixels));
+		failed |= !zest_CopyImageToBitmap(device, blit_fresh, output_pixels);
+		failed |= !quadrants_equal(output_pixels, 8, blit_quadrant_colours);
+	} else {
+		failed = 1;
+	}
+	if (blit_source_handle.value) zest_FreeImageNow(blit_source_handle);
+	if (blit_destination_handle.value) zest_FreeImageNow(blit_destination_handle);
+	if (blit_fresh_handle.value) zest_FreeImageNow(blit_fresh_handle);
+
+	//3. imm_ResolveImage (4x MSAA -> texture and fresh attachment)
+	zest_uint black_pixels[16 * 16];
+	for (zest_uint index = 0; index != 16 * 16; ++index) black_pixels[index] = 0xFF000000u;
+	zest_image_handle msaa_handle = create_multisampled_attachment(device, 16, 16, zest_sample_count_4_bit);
+	zest_image_info_t resolve_destination_info = zest_CreateImageInfo(16, 16);
+	resolve_destination_info.format = zest_format_r8g8b8a8_unorm;
+	resolve_destination_info.flags = zest_image_preset_texture | zest_image_flag_transfer_src;
+	zest_image_handle resolve_destination_handle = zest_CreateImageWithPixels(device, black_pixels, sizeof(black_pixels), &resolve_destination_info);
+	zest_image_info_t resolve_fresh_info = zest_CreateImageInfo(16, 16);
+	resolve_fresh_info.format = zest_format_r8g8b8a8_unorm;
+	resolve_fresh_info.flags = zest_image_preset_color_attachment | zest_image_flag_transfer_src;
+	zest_image_handle resolve_fresh_handle = zest_CreateImage(device, &resolve_fresh_info);
+	if (msaa_handle.value && resolve_destination_handle.value && resolve_fresh_handle.value) {
+		zest_image msaa = zest_GetImage(msaa_handle);
+		zest_image resolve_destination = zest_GetImage(resolve_destination_handle);
+		zest_image resolve_fresh = zest_GetImage(resolve_fresh_handle);
+		zest_queue queue = zest_imm_BeginCommandBuffer(device, zest_queue_graphics);
+		failed |= !queue || !zest_imm_ClearColorImage(queue, msaa, colour_clear_value(0.2f, 0.4f, 0.6f));
+		failed |= !zest_imm_EndCommandBuffer(queue);
+		queue = zest_imm_BeginCommandBuffer(device, zest_queue_graphics);
+		failed |= !queue || !zest_imm_ResolveImage(queue, msaa, resolve_destination);
+		failed |= !zest_imm_ResolveImage(queue, msaa, resolve_fresh);
+		failed |= !zest_imm_EndCommandBuffer(queue);
+		zest_uint resolved_pixels[16 * 16];
+		memset(resolved_pixels, 0, sizeof(resolved_pixels));
+		failed |= !zest_CopyImageToBitmap(device, resolve_destination, resolved_pixels);
+		failed |= !pixels_match(resolved_pixels, 16 * 16, blue_expected);
+		memset(resolved_pixels, 0, sizeof(resolved_pixels));
+		failed |= !zest_CopyImageToBitmap(device, resolve_fresh, resolved_pixels);
+		failed |= !pixels_match(resolved_pixels, 16 * 16, blue_expected);
+	} else {
+		failed = 1;
+	}
+	if (msaa_handle.value) zest_FreeImageNow(msaa_handle);
+	if (resolve_destination_handle.value) zest_FreeImageNow(resolve_destination_handle);
+	if (resolve_fresh_handle.value) zest_FreeImageNow(resolve_fresh_handle);
+
+	//4. imm_ClearColorImage (RTV + forced UAV on Direct and Compute) & imm_ClearDepthStencilImage
+	zest_image_info_t storage_clear_info = zest_CreateImageInfo(16, 16);
+	storage_clear_info.format = zest_format_r8g8b8a8_unorm;
+	storage_clear_info.flags = zest_image_flag_storage | zest_image_flag_transfer_dst | zest_image_flag_transfer_src | zest_image_flag_device_local;
+	storage_clear_info.mip_levels = 3;
+	zest_image_handle storage_clear_handle = zest_CreateImage(device, &storage_clear_info);
+	zest_image_info_t depth_clear_info = zest_CreateImageInfo(16, 16);
+	depth_clear_info.format = zest_format_d32_sfloat;
+	depth_clear_info.flags = zest_image_preset_depth_attachment | zest_image_flag_transfer_src;
+	zest_image_handle depth_clear_handle = zest_CreateImage(device, &depth_clear_info);
+	if (storage_clear_handle.value && depth_clear_handle.value) {
+		zest_image storage_clear = zest_GetImage(storage_clear_handle);
+		zest_image depth_clear = zest_GetImage(depth_clear_handle);
+		zest_queue queue = zest_imm_BeginCommandBuffer(device, zest_queue_graphics);
+		failed |= !queue || !zest_imm_ClearColorImage(queue, storage_clear, colour_clear_value(0.2f, 0.4f, 0.6f));
+		failed |= !zest_imm_EndCommandBuffer(queue);
+		failed |= legacy_mips_match(device, storage_clear, blue_expected);
+
+		zest__dx_forced_uav_clear = ZEST_TRUE;
+		queue = zest_imm_BeginCommandBuffer(device, zest_queue_graphics);
+		failed |= !queue || !zest_imm_ClearColorImage(queue, storage_clear, colour_clear_value(0.6f, 0.4f, 0.2f));
+		failed |= !zest_imm_EndCommandBuffer(queue);
+		failed |= legacy_mips_match(device, storage_clear, orange_expected);
+
+		queue = zest_imm_BeginCommandBuffer(device, zest_queue_compute);
+		failed |= !queue || !zest_imm_ClearColorImage(queue, storage_clear, colour_clear_value(0.2f, 0.4f, 0.6f));
+		failed |= !zest_imm_EndCommandBuffer(queue);
+		zest__dx_forced_uav_clear = ZEST_FALSE;
+		failed |= legacy_mips_match(device, storage_clear, blue_expected);
+
+		queue = zest_imm_BeginCommandBuffer(device, zest_queue_graphics);
+		failed |= !queue || !zest_imm_ClearDepthStencilImage(queue, depth_clear, 0.25f, 0);
+		failed |= !zest_imm_EndCommandBuffer(queue);
+		float depths[16 * 16] = {};
+		failed |= !zest__dx_read_subresource_legacy(device, depth_clear, 0, 0, depths);
+		for (zest_uint index = 0; index != 16 * 16; ++index) failed |= depths[index] != 0.25f;
+	} else {
+		failed = 1;
+	}
+	if (storage_clear_handle.value) zest_FreeImageNow(storage_clear_handle);
+	if (depth_clear_handle.value) zest_FreeImageNow(depth_clear_handle);
+
+	//5. imm_GenerateMipMaps (read back non-mip-0 with zest__dx_read_subresource_legacy)
+	zest_uint split_pixels[16 * 16];
+	for (zest_uint index = 0; index != 16 * 16; ++index) split_pixels[index] = (index % 16) < 8 ? 0xFF0000FFu : 0xFFFF0000u;
+	zest_image_info_t mip_info = zest_CreateImageInfo(16, 16);
+	mip_info.format = zest_format_r8g8b8a8_unorm;
+	mip_info.flags = zest_image_preset_texture_mipmaps;
+	zest_image_handle mip_handle = zest_CreateImage(device, &mip_info);
+	if (mip_handle.value) {
+		zest_image mip_image = zest_GetImage(mip_handle);
+		failed |= !zest_CopyBitmapToImage(device, split_pixels, sizeof(split_pixels), mip_image, 16, 16);
+		zest_queue queue = zest_imm_BeginCommandBuffer(device, zest_queue_graphics);
+		failed |= !queue || !zest_imm_GenerateMipMaps(queue, mip_image);
+		failed |= !zest_imm_EndCommandBuffer(queue);
+		zest_uint mip_one[8 * 8] = {};
+		zest_uint last_mip = 0;
+		failed |= !zest__dx_read_subresource_legacy(device, mip_image, 1, 0, mip_one);
+		failed |= !zest__dx_read_subresource_legacy(device, mip_image, 4, 0, &last_mip);
+		for (zest_uint row = 0; row != 8; ++row) {
+			failed |= !pixels_within(mip_one + row * 8, 4, mip_red, 0);
+			failed |= !pixels_within(mip_one + row * 8 + 4, 4, mip_blue, 0);
+		}
+		failed |= !pixels_within(&last_mip, 1, mip_purple, 1);
+		zest_FreeImageNow(mip_handle);
+	} else {
+		failed = 1;
+	}
+
+	//6. imm_DispatchCompute (Direct + Compute queues, and two back-to-back dispatches in one command buffer)
+	zest_shader_handle compute_shader = zest_CreateShaderFromFile(device, D3D12_HLSL_SHADER_PATH "buffer_write.comp.hlsl", "legacy_imm_compute", zest_compute_shader, NULL, ZEST_TRUE);
+	zest_compute_handle compute_handle = zest_CreateCompute(device, "Legacy Imm Compute", compute_shader);
+	zest_buffer_info_t compute_buffer_info = zest_CreateBufferInfo(zest_buffer_type_storage, zest_memory_usage_gpu_to_cpu);
+	zest_buffer compute_buffer = zest_CreateBuffer(device, IMMEDIATE_COMPUTE_ELEMENTS * 16, &compute_buffer_info);
+	if (compute_handle.value && compute_buffer) {
+		zest_compute compute = zest_GetCompute(compute_handle);
+		zest_uint compute_index = zest_AcquireStorageBufferIndex(device, compute_buffer);
+		failed |= run_immediate_write(device, zest_queue_graphics, compute, compute_buffer, compute_index, 0.f);
+		failed |= run_immediate_write(device, zest_queue_compute, compute, compute_buffer, compute_index, 0.f);
+
+		//Two dispatches in one immediate command buffer exercise the global UAV barrier between dispatches
+		memset(zest_BufferData(compute_buffer), 0, compute_buffer->size);
+		TestPushConstants push = {};
+		push.index1 = (int)compute_index;
+		zest_queue queue = zest_imm_BeginCommandBuffer(device, zest_queue_compute);
+		failed |= !queue;
+		if (queue) {
+			zest_imm_BindComputePipeline(queue, compute);
+			zest_imm_SendPushConstants(queue, &push, sizeof(push));
+			failed |= !zest_imm_DispatchCompute(queue, 8, 1, 1);
+			failed |= !zest_imm_DispatchCompute(queue, 8, 1, 1);
+			failed |= !zest_imm_EndCommandBuffer(queue);
+			const float *floats = (const float *)zest_BufferData(compute_buffer);
+			for (zest_uint index = 0; index != IMMEDIATE_COMPUTE_ELEMENTS; ++index) {
+				failed |= floats[index * 4] != (float)index;
+			}
+		}
+	} else {
+		failed = 1;
+	}
+	if (compute_buffer) zest_FreeBufferNow(compute_buffer);
+	if (compute_handle.value) zest_FreeCompute(compute_handle);
+	if (compute_shader.value) zest_FreeShader(compute_shader);
+
+	//7. GPU timestamp profiling readback (when the adapter supports copy-queue timestamps)
+	zest_create_context_info_t context_info = zest_CreateContextInfo();
+	context_info.flags |= zest_context_init_flag_gpu_profiling;
+	zest_context context = zest_CreateContext(device, &window.window_data, &context_info);
+	zest_buffer profile_staging = zest_CreateStagingBuffer(device, 4096, NULL);
+	if (context && profile_staging) {
+		memset(zest_BufferData(profile_staging), 0x42, profile_staging->size);
+		int recorded_frames[ZEST_MAX_FIF];
+		for (int fif = 0; fif != ZEST_MAX_FIF; ++fif) recorded_frames[fif] = -1;
+		int checked_frames = 0;
+		zest_bool has_copy_timestamps = ZEST_DX_BACKEND(device, device)->support.copy_queue_timestamps;
+
+		for (int frame = 0; frame != ZEST_MAX_FIF + 2 && !failed; ++frame) {
+			SDL_Event event;
+			while (SDL_PollEvent(&event)) {}
+			zest_UpdateDevice(device);
+			if (!zest_BeginFrame(context)) {
+				failed = 1;
+				break;
+			}
+			zest_uint fif = zest_CurrentFIF(context);
+			if (has_copy_timestamps && recorded_frames[fif] >= 0) {
+				zest_uint count = 0;
+				zest_gpu_profile_result_t *results = zest_GetGPUProfileResults(context, &count);
+				char region_name[ZEST_GPU_PROFILE_NAME_LENGTH];
+				snprintf(region_name, sizeof(region_name), "Legacy Profile Region %d", recorded_frames[fif]);
+				zest_bool found_upload = ZEST_FALSE;
+				zest_bool found_compute = ZEST_FALSE;
+				zest_bool found_draw = ZEST_FALSE;
+				zest_bool found_region = ZEST_FALSE;
+				for (zest_uint result_index = 0; result_index != count; ++result_index) {
+					if (results[result_index].depth == 0 && strcmp(results[result_index].name, "Legacy Profile Upload") == 0) found_upload = ZEST_TRUE;
+					if (results[result_index].depth == 0 && strcmp(results[result_index].name, "Legacy Profile Compute") == 0) found_compute = ZEST_TRUE;
+					if (results[result_index].depth == 0 && strcmp(results[result_index].name, "Legacy Profile Draw") == 0) found_draw = ZEST_TRUE;
+					if (results[result_index].depth == 1 && strcmp(results[result_index].name, region_name) == 0) found_region = ZEST_TRUE;
+					double microseconds = results[result_index].microseconds;
+					failed |= microseconds < 0.0 || microseconds > 1000000.0;
+				}
+				failed |= !found_upload || !found_compute || !found_draw || !found_region;
+				failed |= zest_GetGPUProfileTotalTime(context) <= 0.0;
+				checked_frames++;
+			}
+			zest_frame_graph frame_graph = NULL;
+			if (zest_BeginFrameGraph(context, "Legacy GPU Profile", 0)) {
+				zest_ImportSwapchainResource();
+				zest_buffer_resource_info_t buffer_info = {};
+				buffer_info.size = 4096;
+				zest_resource_node upload_buffer = zest_AddTransientBufferResource("Legacy Profile Upload Buffer", &buffer_info);
+				zest_resource_node compute_buffer_node = zest_AddTransientBufferResource("Legacy Profile Compute Buffer", &buffer_info);
+
+				zest_BeginTransferPass("Legacy Profile Upload");
+				zest_ConnectOutput(upload_buffer);
+				zest_SetPassTask(legacy_profile_upload_task, profile_staging);
+				zest_EndPass();
+
+				zest_BeginComputePass("Legacy Profile Compute");
+				zest_ConnectOutput(compute_buffer_node);
+				zest_SetPassTask(legacy_profile_compute_task, &frame);
+				zest_EndPass();
+
+				zest_BeginRenderPass("Legacy Profile Draw");
+				zest_ConnectInput(upload_buffer);
+				zest_ConnectInput(compute_buffer_node);
+				zest_ConnectSwapChainOutput();
+				zest_SetPassTask(zest_EmptyRenderPass, NULL);
+				zest_EndPass();
+
+				frame_graph = zest_EndFrameGraph();
+			}
+			recorded_frames[fif] = frame;
+			zest_EndFrame(context, frame_graph);
+			failed |= frame_graph == NULL || zest_GetFrameGraphResult(frame_graph) != zest_fgs_success;
+		}
+		if (has_copy_timestamps) {
+			failed |= checked_frames == 0;
+		}
+		zest_WaitForIdleDevice(device);
+	} else {
+		failed = 1;
+	}
+	if (profile_staging) zest_FreeBufferNow(profile_staging);
+	if (context) zest_DestroyContext(context);
+	failed |= finish_device(device);
+	close_test_window(&window);
+	return failed;
+}
+
+static const char *legacy_write_storage_image_hlsl =
+	"cbuffer zest_push : register(b0, space0) {\n"
+	"    uint image_index;\n"
+	"    uint padding0;\n"
+	"    uint padding1;\n"
+	"    uint padding2;\n"
+	"    float4 color;\n"
+	"};\n"
+	"RWTexture2D<float4> zest_storage_images[] : register(u0, space106);\n"
+	"[numthreads(8, 8, 1)]\n"
+	"void main(uint3 thread_id : SV_DispatchThreadID) {\n"
+	"    zest_storage_images[NonUniformResourceIndex(image_index)][thread_id.xy] = color;\n"
+	"}\n";
+
+typedef struct d3d12_legacy_write_image_push_t {
+	zest_uint image_index;
+	zest_uint padding[3];
+	float color[4];
+} d3d12_legacy_write_image_push_t;
+
+typedef struct d3d12_legacy_write_image_task_t {
+	zest_compute compute;
+	zest_uint image_index;
+	float color[4];
+	zest_bool clear_first;
+	zest_bool cleared;
+} d3d12_legacy_write_image_task_t;
+
+static void legacy_write_storage_image_task(const zest_command_list command_list, void *user_data) {
+	d3d12_legacy_write_image_task_t *task = (d3d12_legacy_write_image_task_t *)user_data;
+	if (task->clear_first) {
+		zest_resource_node target = zest_GetPassOutputResource(command_list, "Clear Then Write Target");
+		task->cleared = zest_cmd_ImageClear(command_list, zest_GetResourceImage(target));
+	}
+	d3d12_legacy_write_image_push_t push = {};
+	push.image_index = task->image_index;
+	memcpy(push.color, task->color, sizeof(push.color));
+	zest_cmd_BindComputePipeline(command_list, task->compute);
+	zest_cmd_SendPushConstants(command_list, &push, sizeof(push));
+	zest_cmd_DispatchCompute(command_list, 2, 2, 1);
+}
+
+static void legacy_copy_mip_zero_task(const zest_command_list command_list, void *user_data) {
+	zest_resource_node source = zest_GetPassInputResource(command_list, "Copy Seed Source");
+	zest_resource_node destination = zest_GetPassOutputResource(command_list, "Copy Then Render Target");
+	zest_cmd_CopyImageMip(command_list, source, destination, 0, zest_shader_fragment_stage);
+}
+
+typedef struct d3d12_legacy_multi_wave_check_t {
+	zest_device_queue_type wave0_queue_type;
+	zest_uint wave2_submission_index;
+} d3d12_legacy_multi_wave_check_t;
+
+static void legacy_multi_wave_compute_task(const zest_command_list command_list, void *user_data) {
+	d3d12_legacy_multi_wave_check_t *check = (d3d12_legacy_multi_wave_check_t *)user_data;
+	check->wave0_queue_type = ZEST_DX_BACKEND(command_list, command_list)->queue_type;
+}
+
+static void legacy_multi_wave_final_render_task(const zest_command_list command_list, void *user_data) {
+	d3d12_legacy_multi_wave_check_t *check = (d3d12_legacy_multi_wave_check_t *)user_data;
+	check->wave2_submission_index = command_list->submission_index;
+}
+
+int test_d3d12_legacy_barrier_edge_cases(void) {
+	D3D12TestWindow window;
+	if (!open_test_window(&window, "D3D12 Legacy Barrier Edge Cases")) {
+		close_test_window(&window);
+		return 1;
+	}
+	zest_device device = create_windowed_legacy_test_device(&window);
+	if (!device) {
+		close_test_window(&window);
+		return 1;
+	}
+	zest_create_context_info_t context_info = zest_CreateContextInfo();
+	zest_context context = zest_CreateContext(device, &window.window_data, &context_info);
+	zest_shader_handle write_shader = zest_CreateShader(device, legacy_write_storage_image_hlsl, zest_compute_shader, "legacy_write_storage_image", NULL, ZEST_TRUE);
+	zest_compute_handle write_handle = zest_CreateCompute(device, "Legacy Write Storage Image", write_shader);
+
+	zest_image_info_t storage_target_info = zest_CreateImageInfo(16, 16);
+	storage_target_info.format = zest_format_r8g8b8a8_unorm;
+	storage_target_info.flags = zest_image_preset_color_attachment | zest_image_flag_storage | zest_image_flag_transfer_src | zest_image_flag_transfer_dst;
+	zest_image_info_t copy_target_info = zest_CreateImageInfo(16, 16);
+	copy_target_info.format = zest_format_r8g8b8a8_unorm;
+	copy_target_info.flags = zest_image_preset_color_attachment | zest_image_flag_transfer_src | zest_image_flag_transfer_dst;
+	zest_image_handle compute_render_handle = zest_CreateImage(device, &storage_target_info);
+	zest_image_handle clear_write_handle = zest_CreateImage(device, &storage_target_info);
+	zest_image_handle copy_render_handle = zest_CreateImage(device, &copy_target_info);
+
+	zest_uint orange_pixels[16 * 16];
+	for (zest_uint index = 0; index != 16 * 16; ++index) orange_pixels[index] = 0xFF336699u;
+	zest_image_info_t seed_info = zest_CreateImageInfo(16, 16);
+	seed_info.format = zest_format_r8g8b8a8_unorm;
+	seed_info.flags = zest_image_preset_texture | zest_image_flag_transfer_src;
+	zest_image_handle copy_seed_handle = zest_CreateImageWithPixels(device, orange_pixels, sizeof(orange_pixels), &seed_info);
+
+	int failed = !context || !write_handle.value || !compute_render_handle.value || !clear_write_handle.value || !copy_render_handle.value || !copy_seed_handle.value;
+	if (!failed) {
+		zest_compute write_compute = zest_GetCompute(write_handle);
+		zest_image compute_render_image = zest_GetImage(compute_render_handle);
+		zest_image clear_write_image = zest_GetImage(clear_write_handle);
+		zest_image copy_render_image = zest_GetImage(copy_render_handle);
+		zest_image copy_seed_image = zest_GetImage(copy_seed_handle);
+
+		//1. Compute write -> Render pass (LOAD) and CopyImageMip -> Render pass (LOAD) on fresh RT images must preserve Pass 1's output
+		d3d12_legacy_write_image_task_t compute_write_task = {};
+		compute_write_task.compute = write_compute;
+		compute_write_task.image_index = zest_AcquireStorageImageIndex(device, compute_render_image, zest_storage_image_binding);
+		compute_write_task.color[0] = 0.2f;
+		compute_write_task.color[1] = 0.4f;
+		compute_write_task.color[2] = 0.6f;
+		compute_write_task.color[3] = 1.0f;
+
+		//2. zest_cmd_ImageClear on a fresh imported RT|storage image in a Direct compute pass must return to UNORDERED_ACCESS before compute writes
+		d3d12_legacy_write_image_task_t clear_then_write_task = {};
+		clear_then_write_task.compute = write_compute;
+		clear_then_write_task.image_index = zest_AcquireStorageImageIndex(device, clear_write_image, zest_storage_image_binding);
+		clear_then_write_task.color[0] = 0.6f;
+		clear_then_write_task.color[1] = 0.4f;
+		clear_then_write_task.color[2] = 0.2f;
+		clear_then_write_task.color[3] = 1.0f;
+		clear_then_write_task.clear_first = ZEST_TRUE;
+
+		if (zest_BeginCommandGraph(context, "Legacy Discard Edge Cases")) {
+			zest_resource_node compute_target_node = zest_ImportImageResource("Compute Then Render Target", compute_render_image, 0);
+			zest_resource_node copy_seed_node = zest_ImportImageResource("Copy Seed Source", copy_seed_image, 0);
+			zest_resource_node copy_target_node = zest_ImportImageResource("Copy Then Render Target", copy_render_image, 0);
+
+			zest_BeginComputePass("Compute Write RT");
+			zest_ConnectOutput(compute_target_node);
+			zest_SetPassTask(legacy_write_storage_image_task, &compute_write_task);
+			zest_EndPass();
+
+			zest_BeginRenderPass("Render Load After Compute");
+			zest_ConnectOutput(compute_target_node);
+			zest_SetPassTask(zest_EmptyRenderPass, NULL);
+			zest_EndPass();
+
+			zest_BeginTransferPass("Copy Write RT");
+			zest_ConnectInput(copy_seed_node);
+			zest_ConnectOutput(copy_target_node);
+			zest_SetPassTask(legacy_copy_mip_zero_task, NULL);
+			zest_EndPass();
+
+			zest_BeginRenderPass("Render Load After Copy");
+			zest_ConnectOutput(copy_target_node);
+			zest_SetPassTask(zest_EmptyRenderPass, NULL);
+			zest_EndPass();
+
+			zest_frame_graph frame_graph = zest_EndFrameGraph();
+			failed |= frame_graph == NULL || zest_FlushFrameGraphAndWait(frame_graph) != zest_semaphore_status_success;
+			failed |= frame_graph == NULL || zest_GetFrameGraphResult(frame_graph) != zest_fgs_success;
+		} else {
+			failed = 1;
+		}
+		//Run on Direct queue so zest_cmd_ImageClear takes the RTV clear path and must transition back to UNORDERED_ACCESS
+		if (zest_BeginCommandGraph(context, "Legacy Clear Then Compute On Direct")) {
+			zest_resource_node clear_target_node = zest_ImportImageResource("Clear Then Write Target", clear_write_image, 0);
+			zest_BeginComputePass("Clear Then Compute Write");
+			zest_ConnectOutput(clear_target_node);
+			zest_SetPassTask(legacy_write_storage_image_task, &clear_then_write_task);
+			zest_EndPass();
+
+			zest_frame_graph frame_graph = zest_EndFrameGraph();
+			failed |= frame_graph == NULL || zest_FlushFrameGraphAndWait(frame_graph) != zest_semaphore_status_success;
+			failed |= frame_graph == NULL || zest_GetFrameGraphResult(frame_graph) != zest_fgs_success;
+		} else {
+			failed = 1;
+		}
+		failed |= !clear_then_write_task.cleared;
+		zest_uint readback_pixels[16 * 16];
+		memset(readback_pixels, 0, sizeof(readback_pixels));
+		failed |= !zest_CopyImageToBitmap(device, compute_render_image, readback_pixels);
+		failed |= !pixels_match(readback_pixels, 16 * 16, blue_expected);
+		memset(readback_pixels, 0, sizeof(readback_pixels));
+		failed |= !zest_CopyImageToBitmap(device, copy_render_image, readback_pixels);
+		failed |= memcmp(readback_pixels, orange_pixels, sizeof(orange_pixels)) != 0;
+		memset(readback_pixels, 0, sizeof(readback_pixels));
+		failed |= !zest_CopyImageToBitmap(device, clear_write_image, readback_pixels);
+		failed |= !pixels_match(readback_pixels, 16 * 16, orange_expected);
+		failed |= zest_GetValidationErrorCount(device) != 0;
+
+		//3. Multi-wave cross-queue transient image handback across cached frames:
+		//   Wave 0 Compute writes CrossWaveImage -> Wave 1 Direct renders CrossWaveImage -> Wave 2 Direct reads CrossWaveImage
+		const int frame_count = ZEST_MAX_FIF * 2;
+		int cached_count = 0;
+		d3d12_legacy_multi_wave_check_t multi_wave_check = {};
+		for (int frame = 0; frame != frame_count && !failed; ++frame) {
+			SDL_Event event;
+			while (SDL_PollEvent(&event)) {}
+			zest_UpdateDevice(device);
+			if (!zest_BeginFrame(context)) {
+				failed = 1;
+				break;
+			}
+			zest_frame_graph_cache_key_t cache_key = zest_InitialiseCacheKey(context, 0, 0);
+			zest_frame_graph frame_graph = zest_GetCachedFrameGraph(context, &cache_key);
+			cached_count += frame_graph != NULL;
+			if (!frame_graph && zest_BeginFrameGraph(context, "Legacy Multi Wave Transient Handback", &cache_key)) {
+				zest_ImportSwapchainResource();
+				zest_image_resource_info_t transient_image_info = { zest_format_r8g8b8a8_unorm };
+				transient_image_info.width = 16;
+				transient_image_info.height = 16;
+				zest_buffer_resource_info_t bridge_buffer_info = {};
+				bridge_buffer_info.size = 256;
+				zest_resource_node cross_wave_image = zest_AddTransientImageResource("Cross Wave Image", &transient_image_info);
+				zest_resource_node wave1_render_target = zest_AddTransientImageResource("Wave 1 Render Target", &transient_image_info);
+				zest_resource_node wave0_transfer_buffer = zest_AddTransientBufferResource("Wave 0 Transfer Buffer", &bridge_buffer_info);
+				zest_resource_node wave1_compute_buffer = zest_AddTransientBufferResource("Wave 1 Compute Buffer", &bridge_buffer_info);
+
+				//Wave 0: Transfer + Compute share Wave 0 so Compute runs on the async Compute queue
+				zest_BeginTransferPass("Wave 0 Transfer");
+				zest_ConnectOutput(wave0_transfer_buffer);
+				zest_SetPassTask(zest_EmptyRenderPass, NULL);
+				zest_EndPass();
+
+				zest_BeginComputePass("Wave 0 Compute Producer");
+				zest_ConnectOutput(cross_wave_image);
+				zest_SetPassTask(legacy_multi_wave_compute_task, &multi_wave_check);
+				zest_EndPass();
+
+				//Wave 1: Direct acquires Cross Wave Image into shader-read while Compute produces Wave 1 Compute Buffer
+				zest_BeginRenderPass("Wave 1 Direct Render");
+				zest_ConnectInput(cross_wave_image);
+				zest_ConnectOutput(wave1_render_target);
+				zest_SetPassTask(zest_EmptyRenderPass, NULL);
+				zest_EndPass();
+
+				zest_BeginComputePass("Wave 1 Compute Bridge");
+				zest_ConnectInput(wave0_transfer_buffer);
+				zest_ConnectOutput(wave1_compute_buffer);
+				zest_SetPassTask(zest_EmptyRenderPass, NULL);
+				zest_EndPass();
+
+				//Wave 2: Direct samples Cross Wave Image (no acquire barrier on Wave 2; final release must return it to COMMON)
+				zest_BeginRenderPass("Wave 2 Direct Final");
+				zest_ConnectInput(cross_wave_image);
+				zest_ConnectInput(wave1_render_target);
+				zest_ConnectInput(wave1_compute_buffer);
+				zest_ConnectSwapChainOutput();
+				zest_SetPassTask(legacy_multi_wave_final_render_task, &multi_wave_check);
+				zest_EndPass();
+
+				frame_graph = zest_EndFrameGraph();
+			}
+			zest_EndFrame(context, frame_graph);
+			failed |= frame_graph == NULL || zest_GetFrameGraphResult(frame_graph) != zest_fgs_success;
+		}
+		zest_WaitForIdleDevice(device);
+		failed |= cached_count != frame_count - 1;
+		failed |= multi_wave_check.wave0_queue_type != zest_queue_compute;
+		failed |= multi_wave_check.wave2_submission_index < 2;
+		failed |= zest_GetValidationErrorCount(device) != 0;
+	}
+	if (compute_render_handle.value) zest_FreeImageNow(compute_render_handle);
+	if (clear_write_handle.value) zest_FreeImageNow(clear_write_handle);
+	if (copy_render_handle.value) zest_FreeImageNow(copy_render_handle);
+	if (copy_seed_handle.value) zest_FreeImageNow(copy_seed_handle);
+	if (write_handle.value) zest_FreeCompute(write_handle);
+	if (write_shader.value) zest_FreeShader(write_shader);
+	if (context) zest_DestroyContext(context);
+	failed |= finish_device(device);
+	close_test_window(&window);
+	return failed;
+}
+
 static D3D12Test d3d12_tests[] = {
 	{ "D3D12 Builder", test_d3d12_builder },
 	{ "D3D12 Interface IDs", test_d3d12_interface_ids },
@@ -6380,6 +7883,14 @@ static D3D12Test d3d12_tests[] = {
 	{ "D3D12 Imported First Use", test_d3d12_imported_first_use },
 	{ "D3D12 Copy Queue First Use Report", test_d3d12_copy_queue_first_use_report },
 	{ "D3D12 Rescue Clears Tracked State", test_d3d12_rescue_clears_tracked_state },
+	{ "D3D12 Legacy Minimum Spec And Init", test_d3d12_legacy_minimum_spec_and_init },
+	{ "D3D12 Legacy State Table", test_d3d12_legacy_state_table },
+	{ "D3D12 Legacy Buffer Slabs And Reset", test_d3d12_legacy_buffer_slabs_and_reset },
+	{ "D3D12 Legacy Compute SRV And UAV Inputs", test_d3d12_legacy_compute_srv_and_uav_inputs },
+	{ "D3D12 Legacy Transient Aliasing", test_d3d12_legacy_transient_aliasing },
+	{ "D3D12 Legacy Copy Queue Decay And Cross Queue", test_d3d12_legacy_copy_queue_decay_and_cross_queue },
+	{ "D3D12 Legacy Immediate Ops And Profiler", test_d3d12_legacy_immediate_ops_and_profiler },
+	{ "D3D12 Legacy Barrier Edge Cases", test_d3d12_legacy_barrier_edge_cases },
 	{ "D3D12 Device Removal Report", test_d3d12_device_removal_report },
 	//Must stay last, see the test
 	{ "D3D12 Device Removed Mid Frame", test_d3d12_device_removed_mid_frame },

@@ -2161,6 +2161,8 @@ typedef enum zest_device_init_flag_bits {
 	zest_device_init_flag_using_legacy_render_pass = 1 << 9,
 	zest_device_init_flag_enable_memory_budget = 1 << 10,	//Opt in with zest_DeviceBuilderEnableMemoryBudget
 	zest_device_init_flag_use_warp = 1 << 11,	//D3D12 backend only, set with zest_DeviceBuilderUseWarp
+	zest_device_init_flag_force_legacy_barriers = 1 << 12,	//D3D12 backend only, set with zest_DeviceBuilderForceLegacyBarriers
+	zest_device_init_flag_using_legacy_barriers = 1 << 13,
 } zest_device_init_flag_bits;
 
 typedef zest_uint zest_device_init_flags;
@@ -2798,6 +2800,7 @@ typedef struct zest_buffer_t zest_buffer_t;
 typedef struct zest_transient_placement_t zest_transient_placement_t;
 typedef struct zest_transient_arena_t zest_transient_arena_t;
 typedef struct zest_transient_image_slot_t zest_transient_image_slot_t;
+typedef struct zest_transient_buffer_slot_t zest_transient_buffer_slot_t;
 //The maximum number of distinct arena categories a single frame graph can reference (two buffer
 //categories plus however many image memory types its transient images resolve to - more than a
 //couple is already unusual).
@@ -4085,6 +4088,10 @@ typedef struct zest_device_destruction_queue_t {
 //queue below only holds a pointer to an array of them).
 typedef struct zest_transient_image_release_t zest_transient_image_release_t;
 
+typedef struct zest_transient_buffer_release_t {
+	void *backend;
+} zest_transient_buffer_release_t;
+
 //An arena checkout returned at the end of a graph execution. The arena only becomes
 //re-checkout-able when its FIF slot next comes round (the fence has signalled, so its GPU work is
 //complete). frame_graph is identity only, used to un-defer a graph's returns when
@@ -4101,6 +4108,7 @@ typedef struct zest_context_destruction_queue_t {
 	zest_image_view_array_t *transient_view_arrays[ZEST_MAX_FIF];
 	zest_binding_index_for_release_t *transient_binding_indexes[ZEST_MAX_FIF];
 	zest_transient_image_release_t *arena_images[ZEST_MAX_FIF];
+	zest_transient_buffer_release_t *arena_buffers[ZEST_MAX_FIF];
 	zest_device_memory_pool *arena_backings[ZEST_MAX_FIF];
 	zest_deferred_arena_return_t *arena_returns[ZEST_MAX_FIF];
 } zest_context_destruction_queue_t;
@@ -4696,6 +4704,9 @@ typedef struct zest_platform_t {
 	void 		               (*unmap_memory)(zest_device_memory_pool memory_allocation);
 	void					   (*flush_used_buffers)(zest_context context, zest_uint fif);
 	zest_bool				   (*cmd_copy_buffer_one_time)(zest_queue queue, zest_buffer src_buffer, zest_buffer dst_buffer, zest_size size, zest_size src_offset, zest_size dst_offset);
+	//Optional per-buffer backend hooks (NULL unless the backend owns a native resource per buffer)
+	zest_bool                  (*create_buffer_backend)(zest_device device, zest_buffer buffer, const zest_buffer_info_t *buffer_info);
+	void                       (*cleanup_buffer_backend)(zest_device device, zest_buffer buffer);
 	//Images
 	zest_bool 				   (*is_image_format_supported)(zest_device device, zest_format format, zest_image_flags flags);
 	zest_bool 				   (*create_image)(zest_device device, zest_context context, zest_image image, zest_uint layer_count, zest_sample_count_flags num_samples, zest_image_flags flags);
@@ -4705,6 +4716,8 @@ typedef struct zest_platform_t {
 	//categories which transient buffers suballocate from).
 	zest_bool 				   (*create_transient_image_unbound)(zest_device device, zest_context context, zest_image image, zest_uint layer_count, zest_sample_count_flags num_samples, zest_image_flags flags, zest_transient_memory_info_t *info);
 	zest_bool 				   (*bind_image_arena)(zest_device device, zest_image image, zest_device_memory_pool backing, zest_size offset);
+	zest_bool 				   (*bind_buffer_arena)(zest_device device, zest_buffer buffer, zest_device_memory_pool backing, zest_size offset, zest_size size, zest_uint category);
+	void                       (*cleanup_transient_buffer_backend)(zest_device device, void *buffer_backend);
 	zest_device_memory_pool    (*create_arena_backing)(zest_device device, zest_context context, zest_uint category, zest_size size);
 	void                       (*free_arena_backing)(zest_device device, zest_context context, zest_device_memory_pool backing);
 	zest_image_view 		   (*create_image_view)(zest_device device, zest_image image, zest_image_view_type view_type, zest_uint mip_levels_this_view, zest_uint base_mip, zest_uint base_array_index, zest_uint layer_count, zloc_linear_allocator_t *linear_allocator);
@@ -4933,6 +4946,7 @@ ZEST_PRIVATE zest_bool zest__reallocate_buffer(zest_buffer *buffer, zest_size ne
 ZEST_PRIVATE zest_size zest__element_padding_target(zest_device device, zest_size element_alignment);
 ZEST_PRIVATE void zest__pad_buffer(zest_buffer buffer, zest_size padding_target);
 ZEST_PRIVATE void zest__unpad_buffer(zest_buffer buffer);
+ZEST_PRIVATE void zest__update_buffer_mapped(zest_buffer buffer);
 ZEST_PRIVATE zest_bool zest__grow_buffer_geometric(zest_buffer *buffer, zest_size unit_size);
 ZEST_PRIVATE void zest__cleanup_buffers_in_allocators(zest_device device);
 //End Buffer Management
@@ -5014,6 +5028,7 @@ ZEST_PRIVATE zest_image_view_type zest__get_image_view_type(zest_image image);
 ZEST_PRIVATE zest_transient_arena_t *zest__checkout_transient_arena(zest_context context, zest_frame_graph frame_graph, zest_uint category);
 ZEST_PRIVATE zest_bool zest__ensure_arena_backing(zest_context context, zest_transient_arena_t *arena, zest_uint fif, zest_size required);
 ZEST_PRIVATE void zest__retire_transient_image_slot(zest_context context, zest_resource_node resource, zest_transient_image_slot_t *slot);
+ZEST_PRIVATE void zest__retire_transient_buffer_slot(zest_context context, zest_transient_buffer_slot_t *slot);
 ZEST_PRIVATE zest_bool zest__place_transient_resources(zest_context context, zest_frame_graph frame_graph, zloc_linear_allocator_t *allocator);
 ZEST_PRIVATE void zest__retire_frame_graph_images(zest_context context, zest_frame_graph frame_graph);
 ZEST_PRIVATE void zest__destroy_pending_transient_images(zest_context context, zest_frame_graph frame_graph);
@@ -5164,6 +5179,7 @@ ZEST_PRIVATE void zest__set_rg_error_status(zest_frame_graph frame_graph, zest_f
 ZEST_PRIVATE void zest__cache_frame_graph(zest_frame_graph frame_graph);
 ZEST_PRIVATE zest_key zest__hash_frame_graph_cache_key(zest_frame_graph_cache_key_t *cache_key);
 ZEST_PRIVATE zest_bool zest__using_legacy_render_pass(zest_device device);
+ZEST_PRIVATE zest_bool zest__using_legacy_barriers(zest_device device);
 // --- End Internal_render_graph_functions ---
 
 // --- Debug_overlay_functions ---
@@ -5211,6 +5227,9 @@ ZEST_API void zest_DeviceBuilderLogPath(zest_device_builder builder, const char 
 //Force legacy VkRenderPass/VkFramebuffer usage even when dynamic rendering is available (for testing).
 //Vulkan only: does nothing on other platforms.
 ZEST_API void zest_DeviceBuilderForceLegacyRenderPass(zest_device_builder builder);
+//Force legacy D3D12 ResourceBarrier usage even when enhanced barriers are available (for testing).
+//D3D12 only: does nothing on other platforms.
+ZEST_API void zest_DeviceBuilderForceLegacyBarriers(zest_device_builder builder);
 ZEST_API void zest_DeviceBuilderUseWarp(zest_device_builder builder);
 ZEST_API zest_platform_type zest_GetDevicePlatform(zest_device device);
 //Opt in to the backend memory budget query so zest_GetDeviceMemoryBudget can report per-heap budget
@@ -7331,6 +7350,7 @@ typedef struct zest_device_t {
 	zest_size min_uniform_buffer_offset_alignment;
 	zest_size min_storage_buffer_offset_alignment;
 	zest_size buffer_offset_granularity;
+	zest_size transient_buffer_alignment;
 	zest_size max_uniform_buffer_size;
 	zest_size max_storage_buffer_size;
 	//Ceilings on how many descriptors of each type the global bindless set may declare, as reported by
@@ -7893,6 +7913,8 @@ typedef struct zest_buffer_t {
 	zest_size size;							//Size of the buffer on the GPU
 	zest_size memory_offset;				//Offset from the start of the memory pool on the GPU
 	zest_device_memory_pool memory_pool;	//Pointer to the memory pool where this allocation belongs
+	void *mapped;							//CPU pointer to the buffer's data, NULL for device local pools
+	void *backend;							//Optional per-buffer backend object, NULL unless the backend sets create_buffer_backend
 	zest_buffer_usage_flags usage_flags;	//Usage flags of the buffer so that frame graphs can create appropriate barriers
 	zest_size element_alignment;			//Stride the data offset is aligned to, 0 for none
 	zest_size allocation_padding;			//Bytes between the raw block start and memory_offset
@@ -7949,6 +7971,15 @@ typedef struct zest_transient_image_slot_t {
 	zest_bool in_use;                   //True once the slot holds a live image
 } zest_transient_image_slot_t;
 
+typedef struct zest_transient_buffer_slot_t {
+	void *backend;						//Owns the backend buffer resource, heap allocated
+	void *mapped;						//CPU pointer for host visible transient arenas, NULL for GPU arenas
+	zest_size size;						//Placed size the backend resource was created with
+	zest_size offset;					//Arena offset the buffer is bound at
+	zest_uint backing_id;				//Identity of the arena backing the buffer was bound against
+	zest_bool in_use;					//True once the slot holds a live backend buffer
+} zest_transient_buffer_slot_t;
+
 //One entry in a frame graph's transient placement schedule. The schedule is built once at compile
 //time (order, lifetimes and hazard info are size-independent) and lives in the frame graph's
 //memory, so for cached graphs it persists in the frozen block. Sizes and offsets are re-assigned
@@ -7969,7 +8000,10 @@ typedef struct zest_transient_placement_t {
 	zest_bool placed;                   //False when skipped this execution (provider supplied a buffer or zero size)
 	zest_image_backend pending_backend; //Images only: freshly created unbound image awaiting bind this execution
 	zest_buffer_t buffer_proxy;         //Buffers only: resource->storage_buffer points here when placed
-	zest_transient_image_slot_t images[ZEST_MAX_FIF];  //Images only: persistent per-FIF images
+	union {
+		zest_transient_image_slot_t images[ZEST_MAX_FIF];	//Images only: persistent per-FIF images
+		zest_transient_buffer_slot_t buffers[ZEST_MAX_FIF];	//Buffers only: persistent per-FIF backend buffers
+	};
 } zest_transient_placement_t;
 
 //A transient memory arena owned by the context: one device memory backing per frame in flight for
@@ -9328,6 +9362,11 @@ void zest_DeviceBuilderForceLegacyRenderPass(zest_device_builder builder) {
 	ZEST__FLAG(builder->flags, zest_device_init_flag_force_legacy_render_pass);
 }
 
+void zest_DeviceBuilderForceLegacyBarriers(zest_device_builder builder) {
+	ZEST_ASSERT_HANDLE(builder);	//Not a valid zest_device_builder handle. Make sure you call zest_Begin[Platform]DeviceBuilder
+	ZEST__FLAG(builder->flags, zest_device_init_flag_force_legacy_barriers);
+}
+
 void zest_DeviceBuilderUseWarp(zest_device_builder builder) {
 	ZEST_ASSERT_HANDLE(builder);	//Not a valid zest_device_builder handle. Make sure you call zest_Begin[Platform]DeviceBuilder
 	ZEST__FLAG(builder->flags, zest_device_init_flag_use_warp);
@@ -9438,6 +9477,10 @@ zest_device zest__end_device_builder(zest_device_builder builder) {
 			ZEST__FREE_POOL(memory_pool);
 			return NULL;
 		}
+	}
+
+	if (!device->transient_buffer_alignment) {
+		device->transient_buffer_alignment = device->buffer_offset_granularity;
 	}
 
 	zest__initialise_device_stores(device);
@@ -10273,6 +10316,16 @@ zest_bool zest__do_context_scheduled_tasks(zest_context context) {
 		zest_vec_clear(context->deferred_resource_freeing_list.arena_images[context->current_fif]);
 	}
 
+	if (zest_vec_size(context->deferred_resource_freeing_list.arena_buffers[context->current_fif])) {
+		zest_vec_foreach(buffer_index, context->deferred_resource_freeing_list.arena_buffers[context->current_fif]) {
+			zest_transient_buffer_release_t *release = &context->deferred_resource_freeing_list.arena_buffers[context->current_fif][buffer_index];
+			if (release->backend) {
+				context->device->platform->cleanup_transient_buffer_backend(context->device, release->backend);
+			}
+		}
+		zest_vec_clear(context->deferred_resource_freeing_list.arena_buffers[context->current_fif]);
+	}
+
 	//Transient arena backings replaced by larger ones during growth
 	if (zest_vec_size(context->deferred_resource_freeing_list.arena_backings[context->current_fif])) {
 		zest_vec_foreach(i, context->deferred_resource_freeing_list.arena_backings[context->current_fif]) {
@@ -10721,6 +10774,8 @@ void zest__on_add_pool(void* user_data, void* block) {
     buffer->size = pools->memory_pools[zest_vec_last_index(pools->memory_pools)]->size;
     buffer->memory_pool = pools->memory_pools[zest_vec_last_index(pools->memory_pools)];
     buffer->memory_offset = 0;
+    buffer->mapped = NULL;
+    buffer->backend = NULL;
 }
 
 void zest__on_split_block(void* user_data, zloc_header* block, zloc_header* trimmed_block, zloc_size remote_size) {
@@ -10734,13 +10789,15 @@ void zest__on_split_block(void* user_data, zloc_header* block, zloc_header* trim
     //--
     trimmed_buffer->memory_pool = buffer->memory_pool;
     trimmed_buffer->memory_pool->allocator = buffer_allocator;
+    trimmed_buffer->mapped = NULL;
+    trimmed_buffer->backend = NULL;
 }
 
 void zest__on_reallocation_copy(void* user_data, zloc_header* block, zloc_header* new_block) {
     zest_buffer_allocator buffer_allocator = (zest_buffer_allocator_t*)user_data;
     zest_buffer buffer = (zest_buffer)zloc_BlockUserExtensionPtr(block);
     zest_buffer new_buffer = (zest_buffer)zloc_BlockUserExtensionPtr(new_block);
-    if (buffer_allocator->buffer_info.property_flags & zest_memory_property_host_visible_bit) {
+    if ((buffer_allocator->buffer_info.property_flags & zest_memory_property_host_visible_bit) && buffer->memory_pool->mapped && new_buffer->memory_pool->mapped) {
         void *new_data = (void*)((char*)new_buffer->memory_pool->mapped + new_buffer->memory_offset);
         void *data = (void*)((char*)buffer->memory_pool->mapped + buffer->memory_offset);
         memcpy(new_data, data, buffer->size);
@@ -10755,6 +10812,8 @@ void zest__remote_merge_next_callback(void *user_data, zloc_header *block, zloc_
     remote_block->size += next_remote_block->size;
     next_remote_block->memory_offset = 0;
     next_remote_block->size = 0;
+    next_remote_block->mapped = NULL;
+    next_remote_block->backend = NULL;
 	zest_device device = buffer_allocator->device;
 }
 
@@ -10766,6 +10825,8 @@ void zest__remote_merge_prev_callback(void *user_data, zloc_header *prev_block, 
     prev_remote_block->size += remote_block->size;
     remote_block->memory_offset = 0;
     remote_block->size = 0;
+    remote_block->mapped = NULL;
+    remote_block->backend = NULL;
 	zest_device device = buffer_allocator->device;
 }
 
@@ -10837,7 +10898,23 @@ zest_buffer_allocator zest__create_buffer_allocator(zest_device device, zest_con
 //one-off free path in zest_FreeBufferNow for dedicated allocators.
 void zest__destroy_buffer_allocator(zest_buffer_allocator buffer_allocator) {
 	zest_context context = buffer_allocator->context;
-	zloc_allocator *allocator = context ? context->allocator : buffer_allocator->device->allocator;
+	zest_device device = buffer_allocator->device;
+	zloc_allocator *allocator = context ? context->allocator : device->allocator;
+	if (device->platform->cleanup_buffer_backend && buffer_allocator->buffer_info.buffer_usage_flags) {
+		zest_vec_foreach(range_index, buffer_allocator->range_pools) {
+			zest_pool_range pool = buffer_allocator->range_pools[range_index];
+			zloc_header *current_block = (zloc_header *)zloc__first_block_in_pool((zloc_pool *)pool);
+			while (!zloc__is_last_block_in_pool(current_block)) {
+				if (!zloc__is_free_block(current_block)) {
+					zest_buffer buffer = (zest_buffer)zloc_BlockUserExtensionPtr(current_block);
+					if (buffer->backend) {
+						device->platform->cleanup_buffer_backend(device, buffer);
+					}
+				}
+				current_block = zloc__next_physical_block(current_block);
+			}
+		}
+	}
 	zest_vec_foreach(j, buffer_allocator->memory_pools) {
 		zest__destroy_memory(buffer_allocator->memory_pools[j]);
 	}
@@ -11068,6 +11145,12 @@ void zest__unpad_buffer(zest_buffer buffer) {
 	buffer->allocation_padding = 0;
 }
 
+void zest__update_buffer_mapped(zest_buffer buffer) {
+	if (!buffer->backend) {
+		buffer->mapped = buffer->memory_pool && buffer->memory_pool->mapped ? (void *)((char *)buffer->memory_pool->mapped + buffer->memory_offset) : NULL;
+	}
+}
+
 zest_buffer zest_CreateBuffer(zest_device device, zest_size size, zest_buffer_info_t* buffer_info) {
 	ZEST_ASSERT_OR_VALIDATE((buffer_info->property_flags & zest_memory_property_device_local_bit) ||
 							(buffer_info->property_flags & (zest_memory_property_host_visible_bit | zest_memory_property_host_coherent_bit)) ||
@@ -11150,13 +11233,22 @@ zest_buffer zest_CreateBuffer(zest_device device, zest_size size, zest_buffer_in
 	buffer->usage_flags = buffer_info->buffer_usage_flags;
 	buffer->element_alignment = buffer_info->element_alignment;
 	zest__pad_buffer(buffer, padding_target);
+	buffer->backend = NULL;
+	zest__update_buffer_mapped(buffer);
+	if (buffer_info->buffer_usage_flags && device->platform->create_buffer_backend) {
+		if (!device->platform->create_buffer_backend(device, buffer, buffer_info)) {
+			zest__unpad_buffer(buffer);
+			zloc_FreeRemote(buffer_allocator->allocator, buffer);
+			return 0;
+		}
+	}
     return buffer;
 }
 
 zest_buffer zest_CreateStagingBuffer(zest_device device, zest_size size, void* data) {
     zest_buffer_info_t buffer_info = zest_CreateBufferInfo(zest_buffer_type_staging, zest_memory_usage_cpu_to_gpu);
     zest_buffer buffer = zest_CreateBuffer(device, size, &buffer_info);
-    if (data) {
+    if (buffer && data) {
         memcpy(zest_BufferData(buffer), data, size);
     }
     return buffer;
@@ -11208,6 +11300,14 @@ zest_buffer zest_CreateDedicatedBuffer(zest_device device, zest_size size, zest_
 	//The single block sits at offset 0, which is a multiple of any stride
 	buffer->element_alignment = buffer_info->element_alignment;
 	buffer->allocation_padding = 0;
+	buffer->backend = NULL;
+	zest__update_buffer_mapped(buffer);
+	if (buffer_info->buffer_usage_flags && device->platform->create_buffer_backend) {
+		if (!device->platform->create_buffer_backend(device, buffer, buffer_info)) {
+			zest__destroy_buffer_allocator(buffer_allocator);
+			return 0;
+		}
+	}
 	return buffer;
 }
 
@@ -11471,6 +11571,7 @@ zest_bool zest__reallocate_buffer(zest_buffer *buffer, zest_size new_size) {
 	//A relocation lands on a block whose extension data doesn't carry the usage flags, so carry
 	//them over (frame graphs read them to plan barriers).
 	zest_buffer_usage_flags usage_flags = (*buffer)->usage_flags;
+	zest_device device = buffer_allocator->device;
     zest_buffer new_buffer = 0;
 	if (!buffer_allocator->is_dedicated) {
 		if (ZEST__NOT_FLAGGED(buffer_allocator->buffer_info.property_flags, zest_memory_property_host_visible_bit)) {
@@ -11485,10 +11586,38 @@ zest_bool zest__reallocate_buffer(zest_buffer *buffer, zest_size new_size) {
 				ZEST_ASSERT(new_buffer);    //Unable to allocate memory. Out of memory? this needs to be much cleaner!
 			}
 			zest__pad_buffer(new_buffer, padding_target);
+			new_buffer->backend = NULL;
+			zest__update_buffer_mapped(new_buffer);
+			if (buffer_allocator->buffer_info.buffer_usage_flags && device->platform->create_buffer_backend) {
+				if (!device->platform->create_buffer_backend(device, new_buffer, &buffer_allocator->buffer_info)) {
+					zest__unpad_buffer(new_buffer);
+					zloc_FreeRemote(buffer_allocator->allocator, new_buffer);
+					return ZEST_FALSE;
+				}
+			}
 			zest_FreeBuffer(*buffer);
 		} else {
 			zest_size data_size = (*buffer)->size;
 			zest_size previous_padding = (*buffer)->allocation_padding;
+			void *old_backend = (*buffer)->backend;
+			void *old_mapped = (*buffer)->mapped;
+			zest_buffer_t staged_buffer = ZEST__ZERO_INIT(zest_buffer_t);
+			zest_bool has_per_buffer_backend = buffer_allocator->buffer_info.buffer_usage_flags && device->platform->create_buffer_backend != NULL;
+			if (has_per_buffer_backend) {
+				//Create and populate the new native resource before touching zloc so a backend
+				//failure leaves *buffer (its size, offset, backend and mapping) completely intact.
+				staged_buffer.size = new_size;
+				staged_buffer.memory_pool = (*buffer)->memory_pool;
+				if (!device->platform->create_buffer_backend(device, &staged_buffer, &buffer_allocator->buffer_info)) {
+					ZEST_APPEND_LOG(device->log_path.str, "Unable to reallocate buffer backend for %llu bytes.", (zest_ull)new_size);
+					return ZEST_FALSE;
+				}
+				if (old_mapped && staged_buffer.mapped && data_size) {
+					memcpy(staged_buffer.mapped, old_mapped, ZEST__MIN(data_size, staged_buffer.size));
+				}
+			}
+			(*buffer)->backend = NULL;
+			(*buffer)->mapped = NULL;
 			zest__unpad_buffer(*buffer);
 			new_buffer = (zest_buffer)zloc_ReallocateRemote(buffer_allocator->allocator, *buffer, new_size);
 			if (!new_buffer) {
@@ -11496,16 +11625,42 @@ zest_bool zest__reallocate_buffer(zest_buffer *buffer, zest_size new_size) {
 				zest_device_memory_pool buffer_pool = 0;
 				if (zest__add_gpu_memory_pool(buffer_allocator, new_size, &buffer_pool) != ZEST_TRUE) {
 					zest__pad_buffer(*buffer, padding_target);
+					(*buffer)->backend = old_backend;
+					(*buffer)->mapped = old_mapped;
+					if (has_per_buffer_backend && device->platform->cleanup_buffer_backend) {
+						device->platform->cleanup_buffer_backend(device, &staged_buffer);
+					}
 					return ZEST_FALSE;
 				}
 				new_buffer = (zest_buffer)zloc_ReallocateRemote(buffer_allocator->allocator, *buffer, new_size);
-				ZEST_ASSERT(new_buffer);    //Unable to allocate memory. Out of memory? this needs to be much cleaner!
+				if (!new_buffer) {
+					zest__pad_buffer(*buffer, padding_target);
+					(*buffer)->backend = old_backend;
+					(*buffer)->mapped = old_mapped;
+					if (has_per_buffer_backend && device->platform->cleanup_buffer_backend) {
+						device->platform->cleanup_buffer_backend(device, &staged_buffer);
+					}
+					return ZEST_FALSE;
+				}
 			}
 			zest__pad_buffer(new_buffer, padding_target);
-			if (new_buffer->allocation_padding != previous_padding) {
-				//A relocation copied the raw block, so the data still sits at the old padding
-				char *block_start = (char *)new_buffer->memory_pool->mapped + new_buffer->memory_offset - new_buffer->allocation_padding;
-				memmove(block_start + new_buffer->allocation_padding, block_start + previous_padding, data_size);
+			if (has_per_buffer_backend) {
+				new_buffer->backend = staged_buffer.backend;
+				new_buffer->mapped = staged_buffer.mapped;
+				if (old_backend && device->platform->cleanup_buffer_backend) {
+					zest_buffer_t old_temp = ZEST__ZERO_INIT(zest_buffer_t);
+					old_temp.backend = old_backend;
+					old_temp.mapped = old_mapped;
+					device->platform->cleanup_buffer_backend(device, &old_temp);
+				}
+			} else {
+				if (new_buffer->memory_pool->mapped && new_buffer->allocation_padding != previous_padding) {
+					//A relocation copied the raw block, so the data still sits at the old padding
+					char *block_start = (char *)new_buffer->memory_pool->mapped + new_buffer->memory_offset - new_buffer->allocation_padding;
+					memmove(block_start + new_buffer->allocation_padding, block_start + previous_padding, data_size);
+				}
+				new_buffer->backend = NULL;
+				zest__update_buffer_mapped(new_buffer);
 			}
 		}
 	} else {
@@ -11627,6 +11782,9 @@ void zest_FreeBufferNow(zest_buffer buffer) {
 		return;
 	}
 	zest_buffer_allocator buffer_allocator = buffer->memory_pool->allocator;
+	if (buffer->backend && buffer_allocator->device->platform->cleanup_buffer_backend) {
+		buffer_allocator->device->platform->cleanup_buffer_backend(buffer_allocator->device, buffer);
+	}
 	if (buffer_allocator->is_dedicated) {
 		//A one-off buffer owns its whole allocator: releasing it destroys the pool and backing memory
 		//outright rather than returning the block to a shared pool that would linger.
@@ -11634,6 +11792,7 @@ void zest_FreeBufferNow(zest_buffer buffer) {
 		return;
 	}
 	zest__unpad_buffer(buffer);
+	buffer->mapped = NULL;
     zloc_FreeRemote(buffer_allocator->allocator, buffer);
 }
 
@@ -11656,12 +11815,12 @@ void zest_AddCopyCommand(zest_context context, zest_buffer_uploader_t *uploader,
 
 void *zest_BufferData(zest_buffer buffer) {
 	ZEST_ASSERT(buffer, "Buffer pointer was null");
-	return (void*)((char*)buffer->memory_pool->mapped + buffer->memory_offset);
+	return buffer->mapped;
 }
 
 void *zest_BufferDataEnd(zest_buffer buffer) {
 	ZEST_ASSERT(buffer, "Buffer pointer was null");
-	return (void*)((char*)buffer->memory_pool->mapped + buffer->memory_offset + buffer->size);
+	return (void *)((char *)buffer->mapped + buffer->size);
 }
 
 zest_buffer_pool_size_t zest_GetDevicePoolSizeKey(zest_device device, zest_key hash) {
@@ -12456,6 +12615,15 @@ void zest__cleanup_context(zest_context context) {
 			}
 		}
 		zest_vec_free(context->allocator, context->deferred_resource_freeing_list.arena_images[fif]);
+		if (zest_vec_size(context->deferred_resource_freeing_list.arena_buffers[fif])) {
+			zest_vec_foreach(buffer_index, context->deferred_resource_freeing_list.arena_buffers[fif]) {
+				zest_transient_buffer_release_t *release = &context->deferred_resource_freeing_list.arena_buffers[fif][buffer_index];
+				if (release->backend) {
+					context->device->platform->cleanup_transient_buffer_backend(context->device, release->backend);
+				}
+			}
+		}
+		zest_vec_free(context->allocator, context->deferred_resource_freeing_list.arena_buffers[fif]);
 		if (zest_vec_size(context->deferred_resource_freeing_list.arena_backings[fif])) {
 			zest_vec_foreach(i, context->deferred_resource_freeing_list.arena_backings[fif]) {
 				context->device->platform->free_arena_backing(context->device, context, context->deferred_resource_freeing_list.arena_backings[fif][i]);
@@ -14113,6 +14281,7 @@ zest_uint zest_GetContextPendingReleaseCount(zest_context context) {
 	zest_uint count = 0;
 	zest_ForEachFrameInFlight(fif) {
 		count += zest_vec_size(context->deferred_resource_freeing_list.arena_images[fif]);
+		count += zest_vec_size(context->deferred_resource_freeing_list.arena_buffers[fif]);
 		count += zest_vec_size(context->deferred_resource_freeing_list.arena_backings[fif]);
 		count += zest_vec_size(context->deferred_resource_freeing_list.arena_returns[fif]);
 		count += zest_vec_size(context->deferred_resource_freeing_list.transient_images[fif]);
@@ -14957,6 +15126,15 @@ void zest__retire_transient_image_slot(zest_context context, zest_resource_node 
 	slot->view = 0;
 }
 
+void zest__retire_transient_buffer_slot(zest_context context, zest_transient_buffer_slot_t *slot) {
+	if (!slot->in_use) return;
+	zest_transient_buffer_release_t release = ZEST__ZERO_INIT(zest_transient_buffer_release_t);
+	release.backend = slot->backend;
+	zest_vec_push(context->allocator, context->deferred_resource_freeing_list.arena_buffers[context->current_fif], release);
+	zest__warn_headless_deferred_growth(context, zest_vec_size(context->deferred_resource_freeing_list.arena_buffers[context->current_fif]), "arena buffer");
+	*slot = ZEST__ZERO_INIT(zest_transient_buffer_slot_t);
+}
+
 //Fold one execution's packing result for a category into the graph's durable per category stats.
 //These outlive the arena checkout (and a trim), so they stay a true record of what this graph needs.
 static void zest__record_graph_arena_stats(zest_frame_graph frame_graph, zest__arena_pack_state_t *state) {
@@ -15183,12 +15361,42 @@ zest_bool zest__place_transient_resources(zest_context context, zest_frame_graph
 		zest_device_memory_pool backing = arena->backing[fif];
 
 		if (resource->type & zest_resource_type_buffer) {
-			entry->buffer_proxy.size = entry->size;
+			if (device->platform->bind_buffer_arena) {
+				zest_size padding_target = zest__element_padding_target(device, resource->buffer_desc.buffer_info.element_alignment);
+				zest_size padding_room = padding_target ? padding_target - 1 : 0;
+				zest_size granularity = device->buffer_offset_granularity;
+				entry->buffer_proxy.size = (resource->buffer_desc.size + padding_room + granularity - 1) & ~(granularity - 1);
+			} else {
+				entry->buffer_proxy.size = entry->size;
+			}
 			entry->buffer_proxy.memory_offset = entry->offset;
 			entry->buffer_proxy.memory_pool = backing;
+			entry->buffer_proxy.backend = NULL;
 			entry->buffer_proxy.usage_flags = resource->buffer_desc.buffer_info.buffer_usage_flags;
 			entry->buffer_proxy.element_alignment = resource->buffer_desc.buffer_info.element_alignment;
 			zest__pad_buffer(&entry->buffer_proxy, zest__element_padding_target(device, entry->buffer_proxy.element_alignment));
+			zest__update_buffer_mapped(&entry->buffer_proxy);
+			if (device->platform->bind_buffer_arena) {
+				zest_transient_buffer_slot_t *slot = &entry->buffers[fif];
+				zest_bool matches = slot->in_use &&
+					slot->size == entry->size &&
+					slot->offset == entry->offset &&
+					slot->backing_id == arena->backing_id[fif];
+				if (!matches) {
+					zest__retire_transient_buffer_slot(context, slot);
+					if (!device->platform->bind_buffer_arena(device, &entry->buffer_proxy, backing, entry->offset, entry->size, entry->category)) {
+						return ZEST_FALSE;
+					}
+					slot->backend = entry->buffer_proxy.backend;
+					slot->mapped = entry->buffer_proxy.mapped;
+					slot->size = entry->size;
+					slot->offset = entry->offset;
+					slot->backing_id = arena->backing_id[fif];
+					slot->in_use = ZEST_TRUE;
+				}
+				entry->buffer_proxy.backend = slot->backend;
+				entry->buffer_proxy.mapped = slot->mapped;
+			}
 			resource->storage_buffer = &entry->buffer_proxy;
 			#ifdef ZEST_DEBUGGING
 			resource->buffer_identifier = (void *)&entry->buffer_proxy;
@@ -15275,7 +15483,14 @@ zest_bool zest__place_transient_resources(zest_context context, zest_frame_graph
 void zest__retire_frame_graph_images(zest_context context, zest_frame_graph frame_graph) {
 	zest_vec_foreach(schedule_index, frame_graph->transient_schedule) {
 		zest_transient_placement_t *entry = &frame_graph->transient_schedule[schedule_index];
-		if (entry->resource->type & zest_resource_type_buffer) continue;
+		if (entry->resource->type & zest_resource_type_buffer) {
+			if (context->device->platform->cleanup_transient_buffer_backend) {
+				zest_ForEachFrameInFlight(fif) {
+					zest__retire_transient_buffer_slot(context, &entry->buffers[fif]);
+				}
+			}
+			continue;
+		}
 		zest_ForEachFrameInFlight(fif) {
 			zest__retire_transient_image_slot(context, entry->resource, &entry->images[fif]);
 		}
@@ -15448,6 +15663,10 @@ zest_key zest__hash_frame_graph_cache_key(zest_frame_graph_cache_key_t *cache_ke
 
 zest_bool zest__using_legacy_render_pass(zest_device device) {
 	return ZEST__FLAGGED(device->init_flags, zest_device_init_flag_using_legacy_render_pass);
+}
+
+zest_bool zest__using_legacy_barriers(zest_device device) {
+	return ZEST__FLAGGED(device->init_flags, zest_device_init_flag_using_legacy_barriers);
 }
 
 void zest__cache_frame_graph(zest_frame_graph frame_graph) {
@@ -15772,6 +15991,8 @@ void zest__add_image_barriers(zest_frame_graph frame_graph, zloc_linear_allocato
 	zest_resource_state_t *last_state = &zest_vec_back(resource->journey);
 	//An imported image whose graph ends on another queue than it starts is handed back for the next execution's first use
 	zest_bool hands_back = imported_image && first_state->queue_family_index != last_state->queue_family_index;
+	//Legacy D3D12 has no UNDEFINED state, so cached cross-queue transients return to COMMON on their last pass
+	zest_bool legacy_transient_handback = !imported_image && zest__using_legacy_barriers(context->device) && first_state->queue_family_index != last_state->queue_family_index;
     if (!prev_state) {
         //This is the first state of the resource
         //If there's no previous state then we need to see if a barrier is needed to transition from the resource
@@ -15884,7 +16105,7 @@ void zest__add_image_barriers(zest_frame_graph frame_graph, zloc_linear_allocato
 									current_usage->stage_mask, dst_stage);
 			#endif
         }
-    } else if (hands_back) {
+    } else if (hands_back || legacy_transient_handback) {
 		//The release half of the handback, in the same layouts and families as the first use's acquire
 		zest_image_layout first_usage_layout = first_state->usage.image_layout;
         context->device->platform->add_frame_graph_image_barrier(resource, barriers, ZEST_FALSE, ZEST_FALSE,
@@ -16865,7 +17086,7 @@ zest_frame_graph zest__compile_frame_graph() {
                 if (resource->type & zest_resource_type_buffer) {
                     entry.category = ZEST__FLAGGED(resource->buffer_desc.buffer_info.property_flags, zest_memory_property_host_visible_bit)
                         ? ZEST_ARENA_CATEGORY_CPU_BUFFERS : ZEST_ARENA_CATEGORY_GPU_BUFFERS;
-                    entry.alignment = context->device->buffer_offset_granularity;
+                    entry.alignment = context->device->transient_buffer_alignment;
                 } else {
                     //Image categories depend on the backend's memory requirements which are only
                     //known once an image is created, so they resolve at first materialisation.
@@ -16878,6 +17099,7 @@ zest_frame_graph zest__compile_frame_graph() {
     }
 
     //Plan_resource_barriers
+    zest_bool using_legacy_barriers = zest__using_legacy_barriers(context->device);
     zest_bucket_array_foreach(resource_index, frame_graph->resources) {
         zest_resource_node resource = zest_bucket_array_get(&frame_graph->resources, zest_resource_node_t, resource_index);
         if (resource->aliased_resource) continue;
@@ -16907,6 +17129,53 @@ zest_frame_graph zest__compile_frame_graph() {
                     exe_details->requires_render_pass = ZEST_TRUE;
                 }
             } else if(resource->type & zest_resource_type_buffer) {
+                if (using_legacy_barriers) {
+                    //When one pass connects a buffer as both input and output, skip the input entry so the output owns the pass
+                    if (next_state && next_state->pass_index == current_state->pass_index && !current_usage->is_output) {
+                        continue;
+                    }
+                    if (prev_state && prev_state->pass_index == current_state->pass_index) {
+                        continue;
+                    }
+                    zest_bool same_batch = prev_state && ((prev_state->submission_id >> 16) == (current_state->submission_id >> 16));
+                    zest_bool queue_changed = prev_state && (prev_state->queue_family_index != current_state->queue_family_index);
+                    zest_bool needs_legacy_acquire = !prev_state || !same_batch || queue_changed ||
+                        prev_state->usage.access_mask != current_usage->access_mask ||
+                        (current_usage->access_mask & zest_access_write_bits_general);
+                    if (needs_legacy_acquire) {
+                        zest_access_flags src_access = prev_state ? prev_state->usage.access_mask : (resource->access_mask | resource->aliasing_src_access_mask);
+                        zest_pipeline_stage_flags src_stage = prev_state ? prev_state->usage.stage_mask : (resource->last_stage_mask | resource->aliasing_src_stage_mask);
+                        zest_uint src_family = ZEST_QUEUE_FAMILY_IGNORED;
+                        zest_uint dst_family = ZEST_QUEUE_FAMILY_IGNORED;
+                        if (!prev_state) {
+                            src_family = resource->current_queue_family_index;
+                            if (src_family != ZEST_QUEUE_FAMILY_IGNORED) {
+                                dst_family = current_state->queue_family_index;
+                            }
+                        } else if (queue_changed) {
+                            src_family = prev_state->queue_family_index;
+                            dst_family = current_state->queue_family_index;
+                            zest_submission_batch_t *batch = zest__get_submission_batch(current_state->submission_id);
+                            batch->queue_wait_stages |= prev_state->usage.stage_mask;
+                        }
+                        zest_access_flags dst_access = current_usage->access_mask;
+                        if (!current_usage->is_output && (current_usage->stage_mask & zest_pipeline_stage_compute_shader_bit)) {
+                            dst_access = zest_access_shader_read_bit;
+                        }
+                        context->device->platform->add_frame_graph_buffer_barrier(resource, barriers, ZEST_TRUE,
+                                                                                  src_access, dst_access,
+                                                                                  src_family, dst_family,
+                                                                                  src_stage, current_state->usage.stage_mask);
+                        #ifdef ZEST_DEBUGGING
+                        zest__add_buffer_barrier(resource, barriers, ZEST_TRUE,
+                                                 src_access, dst_access,
+                                                 src_family, dst_family,
+                                                 src_stage, current_state->usage.stage_mask);
+                        #endif
+                    }
+                    prev_state = current_state;
+                    continue;
+                }
                 if (!prev_state) {
                     //This is the first state of the resource
                     //If there's no previous state then we need to see if a barrier is needed to transition from the resource
@@ -19574,6 +19843,7 @@ void zest__add_pass_buffer_usage(zest_pass_node pass_node, zest_resource_node re
     zest_resource_usage_t usage = ZEST__ZERO_INIT(zest_resource_usage_t);    
     usage.resource_node = resource;
     usage.purpose = purpose;
+    usage.is_output = is_output;
 
     switch (purpose) {
 		case zest_purpose_vertex_buffer:
