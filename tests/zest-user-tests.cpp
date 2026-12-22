@@ -860,4 +860,91 @@ int test__builtin_shaders_need_no_compiler(ZestTests *tests, Test *test) {
 	test->frame_count++;
 	return 0;
 }
+
+static int check_vk_allocation_callbacks(VkAllocationCallbacks *callbacks, zloc_allocator *allocator) {
+	int failed = 0;
+	int blocks_before = allocator->stats.blocks_in_use;
+	const size_t alignments[8] = { 1, 4, 8, 16, 32, 64, 128, 256 };
+	void *allocations[8] = {};
+
+	for (int alignment_index = 0; alignment_index != 8; ++alignment_index) {
+		size_t alignment = alignments[alignment_index];
+		size_t byte_count = 37 + (size_t)alignment_index * 19;
+		void *memory = callbacks->pfnAllocation(callbacks->pUserData, byte_count, alignment, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+		if (!memory || ((uintptr_t)memory % alignment) != 0) {
+			failed |= 1;
+		} else {
+			memset(memory, 0xA0 + alignment_index, byte_count);
+			zest_vk_allocation_header_t *header = ((zest_vk_allocation_header_t *)memory) - 1;
+			zest_platform_memory_info_t *memory_info = (zest_platform_memory_info_t *)header->raw;
+			if (!(ZEST_IS_INTITIALISED(memory_info->context_info))) {
+				failed |= 2;
+			}
+		}
+		allocations[alignment_index] = memory;
+	}
+	for (int alignment_index = 0; alignment_index != 8; ++alignment_index) {
+		callbacks->pfnFree(callbacks->pUserData, allocations[alignment_index]);
+	}
+
+	//Reallocate from NULL behaves like allocate, then grow and shrink with stricter alignments
+	zest_byte *buffer = (zest_byte *)callbacks->pfnReallocation(callbacks->pUserData, NULL, 32, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+	if (!buffer || ((uintptr_t)buffer % 8) != 0) {
+		failed |= 4;
+	} else {
+		for (zest_uint byte_index = 0; byte_index != 32; ++byte_index) buffer[byte_index] = (zest_byte)(byte_index + 1);
+		buffer = (zest_byte *)callbacks->pfnReallocation(callbacks->pUserData, buffer, 128, 64, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+		if (!buffer || ((uintptr_t)buffer % 64) != 0) {
+			failed |= 8;
+		} else {
+			for (zest_uint byte_index = 0; byte_index != 32; ++byte_index) {
+				if (buffer[byte_index] != (zest_byte)(byte_index + 1)) failed |= 16;
+			}
+			buffer = (zest_byte *)callbacks->pfnReallocation(callbacks->pUserData, buffer, 16, 128, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+			if (!buffer || ((uintptr_t)buffer % 128) != 0) {
+				failed |= 32;
+			} else {
+				for (zest_uint byte_index = 0; byte_index != 16; ++byte_index) {
+					if (buffer[byte_index] != (zest_byte)(byte_index + 1)) failed |= 64;
+				}
+			}
+		}
+		if (callbacks->pfnReallocation(callbacks->pUserData, buffer, 0, 16, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT) != NULL) {
+			failed |= 128;
+		}
+	}
+
+	if (callbacks->pfnReallocation(callbacks->pUserData, NULL, 0, 16, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT) != NULL) {
+		failed |= 256;
+	}
+	callbacks->pfnFree(callbacks->pUserData, NULL);
+	if (allocator->stats.blocks_in_use != blocks_before) {
+		failed |= 512;
+	}
+	return failed;
+}
+
+int test__vk_allocation_callback_alignment(ZestTests *tests, Test *test) {
+	ZEST_SET_MEMORY_CONTEXT(tests->device, zest_memory_context_device, zest_command_buffer);
+	test->result |= check_vk_allocation_callbacks(&tests->device->backend->allocation_callbacks, tests->device->allocator);
+	ZEST_SET_MEMORY_CONTEXT(tests->context, zest_memory_context_context, zest_command_buffer);
+	test->result |= check_vk_allocation_callbacks(&tests->context->backend->allocation_callbacks, tests->context->allocator);
+	test->frame_count++;
+	return test->result;
+}
+
+int test__vk_present_mode_priority(ZestTests *tests, Test *test) {
+	VkPresentModeKHR mailbox_first[3] = { VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_FIFO_KHR };
+	VkPresentModeKHR fifo_first[3] = { VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_MAILBOX_KHR };
+	VkPresentModeKHR mailbox_only[2] = { VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_MAILBOX_KHR };
+	VkPresentModeKHR fifo_only[1] = { VK_PRESENT_MODE_FIFO_KHR };
+
+	test->result |= zest__vk_choose_present_mode(mailbox_first, 3, ZEST_TRUE) != VK_PRESENT_MODE_FIFO_KHR;
+	test->result |= zest__vk_choose_present_mode(mailbox_first, 3, ZEST_FALSE) != VK_PRESENT_MODE_IMMEDIATE_KHR;
+	test->result |= zest__vk_choose_present_mode(fifo_first, 3, ZEST_FALSE) != VK_PRESENT_MODE_IMMEDIATE_KHR;
+	test->result |= zest__vk_choose_present_mode(mailbox_only, 2, ZEST_FALSE) != VK_PRESENT_MODE_MAILBOX_KHR;
+	test->result |= zest__vk_choose_present_mode(fifo_only, 1, ZEST_FALSE) != VK_PRESENT_MODE_FIFO_KHR;
+	test->frame_count++;
+	return test->result;
+}
 #endif

@@ -171,7 +171,7 @@ void InitialiseTests(ZestTests *tests) {
 	RegisterTest(tests, { "Frame Graph Transient Structured Buffer", test__transient_structured_buffer, 0, 1, 0, 0, tests->simple_create_info });
 	zest_create_context_info_t profiling_create_info = tests->simple_create_info;
 	profiling_create_info.flags |= zest_context_init_flag_gpu_profiling | zest_context_init_flag_debug_overlay;
-	RegisterTest(tests, { "GPU Profiler Timestamps", test__gpu_profiler_timestamps, 0, ZEST_MAX_FIF * 2 + 2, 0, 0, profiling_create_info });
+	RegisterTest(tests, { "GPU Profiler Timestamps", test__gpu_profiler_timestamps, 0, ZEST_MAX_FIF * 3 + 2, 0, 0, profiling_create_info });
 	//Layer tests also create transient buffers/images so they stay after the bindless-index
 	//sensitive tests above for the same reason.
 	RegisterTest(tests, { "Layer Test Instance Upload", test__instance_layer_upload, 0, 1, 0, 0, tests->simple_create_info });
@@ -203,6 +203,8 @@ void InitialiseTests(ZestTests *tests) {
 	RegisterTest(tests, { "User Test Sync Validation Flag", test__sync_validation_flag, 0, 1, 0, 0, tests->headless_create_info });
 	RegisterTest(tests, { "User Test Device Builder Freed", test__device_builder_freed, 0, 1, 0, 0, tests->headless_create_info });
 	RegisterTest(tests, { "User Test Built-in Shaders Need No Compiler", test__builtin_shaders_need_no_compiler, 0, 1, 0, 0, tests->headless_create_info });
+	RegisterTest(tests, { "User Test Vulkan Allocation Alignment", test__vk_allocation_callback_alignment, 0, 1, 0, 0, tests->headless_create_info });
+	RegisterTest(tests, { "User Test Vulkan Present Mode Priority", test__vk_present_mode_priority, 0, 1, 0, 0, tests->headless_create_info });
 #endif
 	RegisterTest(tests, { "User Test Swapchain Resize", test__swapchain_resize, 0, 1, 0, 0, tests->simple_create_info });
 
@@ -229,6 +231,10 @@ static const char *vulkan_only_tests[] = {
 	"User Test Device Builder Freed",
 	//Builds a Vulkan device; "Metal Built-in Shaders Need No Compiler" and "D3D12 Built-in Shaders Need No Compiler" cover the others
 	"User Test Built-in Shaders Need No Compiler",
+	//Tests the Vulkan VkAllocationCallbacks helpers directly
+	"User Test Vulkan Allocation Alignment",
+	//Tests the Vulkan present mode picker directly
+	"User Test Vulkan Present Mode Priority",
 	//Expects a blit report D3D12 never gives, as it copies a matching format on the copy queue
 	"Frame Graph Transfer Queue Blit Report",
 };

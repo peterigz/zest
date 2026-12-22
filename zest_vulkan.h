@@ -279,6 +279,9 @@ ZEST_PRIVATE VKAPI_ATTR VkBool32 VKAPI_CALL zest__vk_debug_callback(VkDebugUtils
 ZEST_PRIVATE VkResult zest__vk_create_debug_messenger(VkInstance instance, const VkDebugUtilsMessengerCreateInfoEXT* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkDebugUtilsMessengerEXT* pDebugMessenger);
 
 //Buffers and memory
+ZEST_PRIVATE inline zest_uint zest__vk_find_memory_type(zest_device device, zest_uint typeFilter, VkMemoryPropertyFlags properties);
+ZEST_PRIVATE inline VkResult zest__vk_allocate_memory(zest_device device, const VkMemoryAllocateInfo *alloc_info, const VkAllocationCallbacks *allocation_callbacks, VkDeviceMemory *memory);
+ZEST_PRIVATE inline void zest__vk_free_memory(zest_device device, VkDeviceMemory memory, const VkAllocationCallbacks *allocation_callbacks);
 ZEST_PRIVATE void *zest__vk_create_buffer_allocator_backend(zest_device device, zest_context context, zest_size size, zest_buffer_info_t *buffer_info, zest_uint backend_memory_bits);
 ZEST_PRIVATE zest_bool zest__vk_add_buffer_memory_pool(zest_device device, zest_context context, zest_size size, zest_buffer_allocator buffer_allocator, zest_device_memory_pool memory_pool);
 ZEST_PRIVATE zest_bool zest__vk_create_image_memory_pool(zest_device device, zest_context context, zest_size size_in_bytes, zest_buffer_allocator buffer_allocator, zest_device_memory_pool buffer);
@@ -606,15 +609,36 @@ typedef struct zest_context_backend_t {
 } zest_context_backend_t;
 
 typedef struct zest_command_list_backend_t {
-    VkCommandBuffer command_buffer;
-    zest_device_queue_type queue_types;	//What the list's queue family can run
+	VkCommandBuffer command_buffer;
+	zest_device_queue_type queue_types;	//What the list's queue family can run
+	zest_uint profile_query_begin;		//First timestamp query written on this command buffer
+	zest_uint profile_query_end;		//One past the last timestamp query written on this command buffer
+	zest_uint profile_query_fif;		//Frame in flight those queries belong to
 } zest_command_list_backend_t;
 
+#define ZEST__VK_MAX_PENDING_QUERY_COPIES 32
+
+typedef struct zest_vk_pending_query_copy_t {
+	zest_frame_graph frame_graph;		//Identity only, matched while the same graph is still executing
+	zest_uint submission_index;			//Wave that wrote these queries on a transfer-only queue
+	zest_uint first_query;
+	zest_uint query_count;
+} zest_vk_pending_query_copy_t;
+
 typedef struct zest_gpu_profiler_backend_t {
-    VkDevice logical_device;
-    VkAllocationCallbacks *allocation_callbacks;
-    VkQueryPool query_pool[ZEST_MAX_FIF];
-    zest_u64 *raw_timestamps[ZEST_MAX_FIF];
+	zest_device device;
+	VkDevice logical_device;
+	VkAllocationCallbacks *allocation_callbacks;
+	VkQueryPool query_pool[ZEST_MAX_FIF];
+	VkBuffer readback_buffer;
+	VkDeviceMemory readback_memory;
+	zest_u64 *mapped_timestamps;
+	zest_bool is_coherent;
+	zest_u64 *raw_timestamps[ZEST_MAX_FIF];
+	zest_byte query_slots[ZEST_MAX_FIF][ZEST_MAX_GPU_PROFILE_QUERIES];	//Context queue slot whose slice holds each query
+	zest_vk_pending_query_copy_t pending_copies[ZEST_MAX_FIF][ZEST__VK_MAX_PENDING_QUERY_COPIES];
+	zest_uint pending_copy_count[ZEST_MAX_FIF];
+	zest_bool fallback_full_readback[ZEST_MAX_FIF];
 } zest_gpu_profiler_backend_t;
 
 typedef struct zest_descriptor_pool_backend_t {
@@ -675,41 +699,143 @@ typedef struct zest_swapchain_support_details_t {
 
 zest_bool zest__vk_create_gpu_profiler_backend(zest_context context, zest_gpu_profiler_t *profiler) {
 	zest_device device = context->device;
+	ZEST_ASSERT(profiler->max_queries <= ZEST_MAX_GPU_PROFILE_QUERIES);	//query_slots is sized for ZEST_MAX_GPU_PROFILE_QUERIES per frame in flight
 	zest_gpu_profiler_backend_t *backend = (zest_gpu_profiler_backend_t *)ZEST__ALLOCATE(context->allocator, sizeof(zest_gpu_profiler_backend_t));
+	if (!backend) return ZEST_FALSE;
 	*backend = ZEST__ZERO_INIT(zest_gpu_profiler_backend_t);
+	backend->device = device;
 	backend->logical_device = device->backend->logical_device;
 	backend->allocation_callbacks = &device->backend->allocation_callbacks;
+	profiler->backend = backend;
 
 	VkQueryPoolCreateInfo pool_info = ZEST__ZERO_INIT(VkQueryPoolCreateInfo);
 	pool_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
 	pool_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
 	pool_info.queryCount = profiler->max_queries;
 
+	VkBufferCreateInfo buffer_info = ZEST__ZERO_INIT(VkBufferCreateInfo);
+	VkMemoryAllocateInfo alloc_info = ZEST__ZERO_INIT(VkMemoryAllocateInfo);
+
 	zest_ForEachFrameInFlight(fif) {
-		VkResult result = vkCreateQueryPool(device->backend->logical_device, &pool_info, &device->backend->allocation_callbacks, &backend->query_pool[fif]);
+		ZEST_SET_MEMORY_CONTEXT(device, zest_memory_context_device, zest_command_query_pool);
+		VkResult result = vkCreateQueryPool(backend->logical_device, &pool_info, backend->allocation_callbacks, &backend->query_pool[fif]);
 		if (result != VK_SUCCESS) {
-			ZEST__FREE(context->allocator, backend);
-			return ZEST_FALSE;
+			goto cleanup;
 		}
-		vkResetQueryPool(device->backend->logical_device, backend->query_pool[fif], 0, profiler->max_queries);
-		backend->raw_timestamps[fif] = (zest_u64 *)ZEST__ALLOCATE(context->allocator, sizeof(zest_u64) * profiler->max_queries);
-		memset(backend->raw_timestamps[fif], 0, sizeof(zest_u64) * profiler->max_queries);
+		vkResetQueryPool(backend->logical_device, backend->query_pool[fif], 0, profiler->max_queries);
+	}
+
+	//Partitioned per queue slot and frame in flight so two queues never write the same byte range
+	buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	buffer_info.size = (VkDeviceSize)sizeof(zest_u64) * ZEST_QUEUE_COUNT * ZEST_MAX_FIF * profiler->max_queries;
+	buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+
+	zest_uint queue_families[ZEST_QUEUE_COUNT];
+	zest_uint queue_family_count = 0;
+	for (zest_uint slot_index = 0; slot_index != ZEST_QUEUE_COUNT; ++slot_index) {
+		zest_context_queue context_queue = context->queues[slot_index];
+		if (!context_queue || !(context_queue->queue_manager->type & (zest_queue_graphics | zest_queue_compute))) continue;
+		zest_uint family_index = context_queue->queue_manager->family_index;
+		zest_bool already_added = ZEST_FALSE;
+		for (zest_uint existing_index = 0; existing_index != queue_family_count; ++existing_index) {
+			if (queue_families[existing_index] == family_index) {
+				already_added = ZEST_TRUE;
+				break;
+			}
+		}
+		if (!already_added) {
+			queue_families[queue_family_count++] = family_index;
+		}
+	}
+	if (queue_family_count > 1) {
+		buffer_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+		buffer_info.queueFamilyIndexCount = queue_family_count;
+		buffer_info.pQueueFamilyIndices = queue_families;
+	} else {
+		buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	}
+
+	ZEST_SET_MEMORY_CONTEXT(device, zest_memory_context_device, zest_command_buffer);
+	if (vkCreateBuffer(backend->logical_device, &buffer_info, backend->allocation_callbacks, &backend->readback_buffer) != VK_SUCCESS) {
+		goto cleanup;
+	}
+
+	VkMemoryRequirements memory_requirements;
+	vkGetBufferMemoryRequirements(backend->logical_device, backend->readback_buffer, &memory_requirements);
+
+	zest_uint memory_type_index = zest__vk_find_memory_type(device, memory_requirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+	backend->is_coherent = ZEST_TRUE;
+	if (memory_type_index == ZEST_INVALID) {
+		memory_type_index = zest__vk_find_memory_type(device, memory_requirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+		backend->is_coherent = ZEST_FALSE;
+	}
+	if (memory_type_index == ZEST_INVALID) {
+		memory_type_index = zest__vk_find_memory_type(device, memory_requirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+		backend->is_coherent = ZEST_TRUE;
+	}
+	if (memory_type_index == ZEST_INVALID) {
+		goto cleanup;
+	}
+
+	alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	alloc_info.allocationSize = memory_requirements.size;
+	alloc_info.memoryTypeIndex = memory_type_index;
+
+	ZEST_SET_MEMORY_CONTEXT(device, zest_memory_context_device, zest_command_allocate_memory_pool);
+	if (zest__vk_allocate_memory(device, &alloc_info, backend->allocation_callbacks, &backend->readback_memory) != VK_SUCCESS) {
+		goto cleanup;
+	}
+	if (vkBindBufferMemory(backend->logical_device, backend->readback_buffer, backend->readback_memory, 0) != VK_SUCCESS) {
+		goto cleanup;
+	}
+	if (vkMapMemory(backend->logical_device, backend->readback_memory, 0, VK_WHOLE_SIZE, 0, (void **)&backend->mapped_timestamps) != VK_SUCCESS) {
+		goto cleanup;
+	}
+
+	zest_ForEachFrameInFlight(fif2) {
+		backend->raw_timestamps[fif2] = (zest_u64 *)ZEST__ALLOCATE(context->allocator, sizeof(zest_u64) * profiler->max_queries);
+		if (!backend->raw_timestamps[fif2]) {
+			goto cleanup;
+		}
+		memset(backend->raw_timestamps[fif2], 0, sizeof(zest_u64) * profiler->max_queries);
+		profiler->raw_timestamps[fif2] = backend->raw_timestamps[fif2];
 	}
 
 	profiler->timestamp_period_ns = device->backend->properties.limits.timestampPeriod;
-	profiler->backend = backend;
-	zest_ForEachFrameInFlight(fif2) {
-		profiler->raw_timestamps[fif2] = backend->raw_timestamps[fif2];
-	}
 	return ZEST_TRUE;
+
+cleanup:
+	zest__vk_cleanup_gpu_profiler_backend(profiler);
+	zest_ForEachFrameInFlight(cleanup_fif) {
+		if (backend->raw_timestamps[cleanup_fif]) {
+			ZEST__FREE(context->allocator, backend->raw_timestamps[cleanup_fif]);
+			profiler->raw_timestamps[cleanup_fif] = NULL;
+		}
+	}
+	ZEST__FREE(context->allocator, backend);
+	profiler->backend = NULL;
+	return ZEST_FALSE;
 }
 
 void zest__vk_cleanup_gpu_profiler_backend(zest_gpu_profiler_t *profiler) {
 	if (!profiler->backend) return;
 	zest_gpu_profiler_backend_t *backend = (zest_gpu_profiler_backend_t *)profiler->backend;
+	if (backend->mapped_timestamps) {
+		vkUnmapMemory(backend->logical_device, backend->readback_memory);
+		backend->mapped_timestamps = NULL;
+	}
+	if (backend->readback_buffer) {
+		vkDestroyBuffer(backend->logical_device, backend->readback_buffer, backend->allocation_callbacks);
+		backend->readback_buffer = VK_NULL_HANDLE;
+	}
+	if (backend->readback_memory) {
+		zest__vk_free_memory(backend->device, backend->readback_memory, backend->allocation_callbacks);
+		backend->readback_memory = VK_NULL_HANDLE;
+	}
 	zest_ForEachFrameInFlight(fif) {
 		if (backend->query_pool[fif]) {
 			vkDestroyQueryPool(backend->logical_device, backend->query_pool[fif], backend->allocation_callbacks);
+			backend->query_pool[fif] = VK_NULL_HANDLE;
 		}
 	}
 }
@@ -717,28 +843,79 @@ void zest__vk_cleanup_gpu_profiler_backend(zest_gpu_profiler_t *profiler) {
 void zest__vk_reset_gpu_query_pool(zest_gpu_profiler_t *profiler, zest_uint fif) {
 	zest_gpu_profiler_backend_t *backend = (zest_gpu_profiler_backend_t *)profiler->backend;
 	vkResetQueryPool(backend->logical_device, backend->query_pool[fif], 0, profiler->max_queries);
+	backend->pending_copy_count[fif] = 0;
+	backend->fallback_full_readback[fif] = ZEST_FALSE;
 }
 
 void zest__vk_write_timestamp(const zest_command_list command_list, zest_gpu_profiler_t *profiler, zest_uint fif, zest_uint query_index, zest_bool is_end) {
 	zest_gpu_profiler_backend_t *backend = (zest_gpu_profiler_backend_t *)profiler->backend;
-	VkCommandBuffer cmd = command_list->backend->command_buffer;
+	zest_command_list_backend_t *list_backend = command_list->backend;
 	VkPipelineStageFlagBits2 stage = is_end ? VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
-	command_list->device->backend->pfn_vkCmdWriteTimestamp2(cmd, stage, backend->query_pool[fif], query_index);
+	command_list->device->backend->pfn_vkCmdWriteTimestamp2(list_backend->command_buffer, stage, backend->query_pool[fif], query_index);
+	if (list_backend->profile_query_begin == list_backend->profile_query_end) {
+		list_backend->profile_query_begin = query_index;
+		list_backend->profile_query_end = query_index + 1;
+	} else {
+		list_backend->profile_query_begin = ZEST__MIN(list_backend->profile_query_begin, query_index);
+		list_backend->profile_query_end = ZEST__MAX(list_backend->profile_query_end, query_index + 1);
+	}
+	list_backend->profile_query_fif = fif;
 }
 
 zest_bool zest__vk_readback_gpu_timestamps(zest_gpu_profiler_t *profiler, zest_uint fif, zest_uint query_count) {
 	zest_gpu_profiler_backend_t *backend = (zest_gpu_profiler_backend_t *)profiler->backend;
-	if (query_count == 0) return ZEST_TRUE;
-	VkResult result = vkGetQueryPoolResults(
-		backend->logical_device,
-		backend->query_pool[fif],
-		0, query_count,
-		sizeof(zest_u64) * query_count,
-		backend->raw_timestamps[fif],
-		sizeof(zest_u64),
-		VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT
-	);
-	return result == VK_SUCCESS;
+	if (query_count == 0) {
+		backend->pending_copy_count[fif] = 0;
+		backend->fallback_full_readback[fif] = ZEST_FALSE;
+		return ZEST_TRUE;
+	}
+	if (backend->fallback_full_readback[fif]) {
+		backend->pending_copy_count[fif] = 0;
+		backend->fallback_full_readback[fif] = ZEST_FALSE;
+		VkResult result = vkGetQueryPoolResults(
+			backend->logical_device,
+			backend->query_pool[fif],
+			0, query_count,
+			sizeof(zest_u64) * query_count,
+			backend->raw_timestamps[fif],
+			sizeof(zest_u64),
+			VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT
+		);
+		return result == VK_SUCCESS;
+	}
+	if (!backend->is_coherent) {
+		VkMappedMemoryRange range = ZEST__ZERO_INIT(VkMappedMemoryRange);
+		range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+		range.memory = backend->readback_memory;
+		range.offset = 0;
+		range.size = VK_WHOLE_SIZE;
+		vkInvalidateMappedMemoryRanges(backend->logical_device, 1, &range);
+	}
+	zest_u64 *raw_timestamps = backend->raw_timestamps[fif];
+	for (zest_uint query_index = 0; query_index != query_count; ++query_index) {
+		zest_uint slot = backend->query_slots[fif][query_index];
+		zest_size slot_fif_base = ((zest_size)slot * ZEST_MAX_FIF + fif) * profiler->max_queries;
+		raw_timestamps[query_index] = backend->mapped_timestamps[slot_fif_base + query_index];
+	}
+	//Fallback only for transfer-only batches that had no later graphics or compute wave to copy them on the GPU
+	zest_bool all_succeeded = ZEST_TRUE;
+	for (zest_uint pending_index = 0; pending_index != backend->pending_copy_count[fif]; ++pending_index) {
+		zest_vk_pending_query_copy_t *pending = &backend->pending_copies[fif][pending_index];
+		if (pending->first_query >= query_count) continue;
+		zest_uint copy_count = ZEST__MIN(pending->query_count, query_count - pending->first_query);
+		VkResult result = vkGetQueryPoolResults(
+			backend->logical_device,
+			backend->query_pool[fif],
+			pending->first_query, copy_count,
+			sizeof(zest_u64) * copy_count,
+			backend->raw_timestamps[fif] + pending->first_query,
+			sizeof(zest_u64),
+			VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT
+		);
+		if (result != VK_SUCCESS) all_succeeded = ZEST_FALSE;
+	}
+	backend->pending_copy_count[fif] = 0;
+	return all_succeeded;
 }
 
 void zest__vk_initialise_platform_callbacks(zest_platform_t *platform) {
@@ -1545,23 +1722,23 @@ ZEST_PRIVATE VkSurfaceFormatKHR zest__vk_choose_swapchain_format(zest_context co
     return available_formats[0];
 }
 
-ZEST_PRIVATE VkPresentModeKHR zest__vk_choose_present_mode(VkPresentModeKHR* available_present_modes, zest_uint mode_count, zest_bool use_vsync) {
-    VkPresentModeKHR best_mode = VK_PRESENT_MODE_FIFO_KHR;
+ZEST_PRIVATE VkPresentModeKHR zest__vk_choose_present_mode(VkPresentModeKHR *available_present_modes, zest_uint mode_count, zest_bool use_vsync) {
+	if (use_vsync) {
+		return VK_PRESENT_MODE_FIFO_KHR;
+	}
 
-    if (use_vsync) {
-        return best_mode;
-    }
+	//Prefer IMMEDIATE when vsync is off to match D3D12 tearing and Metal non-vsync, falling back to MAILBOX then FIFO
+	VkPresentModeKHR best_mode = VK_PRESENT_MODE_FIFO_KHR;
+	for (zest_uint mode_index = 0; mode_index != mode_count; ++mode_index) {
+		if (available_present_modes[mode_index] == VK_PRESENT_MODE_IMMEDIATE_KHR) {
+			return VK_PRESENT_MODE_IMMEDIATE_KHR;
+		}
+		if (available_present_modes[mode_index] == VK_PRESENT_MODE_MAILBOX_KHR) {
+			best_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+		}
+	}
 
-    for(int i = 0; i != mode_count; i++) {
-        if (available_present_modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) {
-            return available_present_modes[i];
-        }
-        else if (available_present_modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) {
-            return available_present_modes[i];
-        }
-    }
-
-    return best_mode;
+	return best_mode;
 }
 
 VkExtent2D zest__vk_choose_swap_extent(zest_context context, VkSurfaceCapabilitiesKHR* capabilities) {
@@ -5433,54 +5610,82 @@ zest_bool zest__vk_imm_end_command_buffer(zest_queue queue) {
 }
 // -- End General_helpers
  
-void *zest__vk_device_allocate_callback(void *pUserData, size_t size, size_t alignment, VkSystemAllocationScope allocationScope) {
-    zest_device device = (zest_device)pUserData;
-    if (device->platform_memory_info.timestamp == 67) {
-        int d = 0;
-    }
-    void *pAllocation = ZEST__ALLOCATE(device->allocator, size + sizeof(zest_platform_memory_info_t));
-    *(zest_platform_memory_info_t *)pAllocation = device->platform_memory_info;
-    return (void *)((zest_platform_memory_info_t *)pAllocation + 1);
+typedef struct zest_vk_allocation_header_t {
+	void *raw;
+	size_t size;
+} zest_vk_allocation_header_t;
+
+ZEST_PRIVATE void *zest__vk_allocate_aligned(zloc_allocator *allocator, zest_platform_memory_info_t memory_info, size_t size, size_t alignment) {
+	size_t effective_alignment = alignment < sizeof(void *) ? sizeof(void *) : alignment;
+	ZEST_ASSERT((effective_alignment & (effective_alignment - 1)) == 0);	//Vulkan allocation alignment must be a power of two
+	size_t overhead = sizeof(zest_platform_memory_info_t) + sizeof(zest_vk_allocation_header_t) + (effective_alignment - 1);
+	if (size > ((size_t)~(size_t)0) - overhead) return NULL;
+	void *raw = ZEST__ALLOCATE(allocator, size + overhead);
+	if (!raw) return NULL;
+	//Keep platform_memory_info at offset 0 of the block so zest_PrintMemoryBlocks can still identify Vulkan allocations
+	*(zest_platform_memory_info_t *)raw = memory_info;
+	uintptr_t payload_start = (uintptr_t)raw + sizeof(zest_platform_memory_info_t) + sizeof(zest_vk_allocation_header_t);
+	uintptr_t aligned_address = (payload_start + (effective_alignment - 1)) & ~(uintptr_t)(effective_alignment - 1);
+	void *aligned = (void *)aligned_address;
+	zest_vk_allocation_header_t *header = ((zest_vk_allocation_header_t *)aligned) - 1;
+	header->raw = raw;
+	header->size = size;
+	return aligned;
 }
 
-void *zest__vk_device_reallocate_callback(void *pUserData, void *pOriginal, size_t size, size_t alignment, VkSystemAllocationScope allocationScope) {
-    zest_device device = (zest_device)pUserData;
-    zest_platform_memory_info_t *pHeader = ((zest_platform_memory_info_t *)pOriginal) - 1;
-    void *pNewAllocation = ZEST__REALLOCATE(device->allocator, pHeader, size + sizeof(zest_platform_memory_info_t));
-    *(zest_platform_memory_info_t *)pNewAllocation = device->platform_memory_info;
-    return (void *)((zest_platform_memory_info_t *)pNewAllocation + 1);
+ZEST_PRIVATE void zest__vk_free_aligned(zloc_allocator *allocator, void *memory) {
+	if (!memory) return;
+	zest_vk_allocation_header_t *header = ((zest_vk_allocation_header_t *)memory) - 1;
+	ZEST__FREE(allocator, header->raw);
 }
 
-void zest__vk_device_free_callback(void *pUserData, void *memory) {
-    if (!memory) return;
-    zest_device device = (zest_device)pUserData;
-    zest_platform_memory_info_t *original_allocation = (zest_platform_memory_info_t *)memory - 1;
-    ZEST__FREE(device->allocator, original_allocation);
+ZEST_PRIVATE void *zest__vk_reallocate_aligned(zloc_allocator *allocator, zest_platform_memory_info_t memory_info, void *original, size_t size, size_t alignment) {
+	if (size == 0) {
+		zest__vk_free_aligned(allocator, original);
+		return NULL;
+	}
+	if (!original) return zest__vk_allocate_aligned(allocator, memory_info, size, alignment);
+	zest_vk_allocation_header_t *old_header = ((zest_vk_allocation_header_t *)original) - 1;
+	size_t old_size = old_header->size;
+	void *new_allocation = zest__vk_allocate_aligned(allocator, memory_info, size, alignment);
+	if (!new_allocation) return NULL;
+	memcpy(new_allocation, original, ZEST__MIN(old_size, size));
+	ZEST__FREE(allocator, old_header->raw);
+	return new_allocation;
 }
 
-void *zest__vk_context_allocate_callback(void *pUserData, size_t size, size_t alignment, VkSystemAllocationScope allocationScope) {
-    zest_context context = (zest_context)pUserData;
-    if (context->platform_memory_info.timestamp == 67) {
-        int d = 0;
-    }
-    void *pAllocation = ZEST__ALLOCATE(context->allocator, size + sizeof(zest_platform_memory_info_t));
-    *(zest_platform_memory_info_t *)pAllocation = context->platform_memory_info;
-    return (void *)((zest_platform_memory_info_t *)pAllocation + 1);
+void *zest__vk_device_allocate_callback(void *user_data, size_t size, size_t alignment, VkSystemAllocationScope allocation_scope) {
+	(void)allocation_scope;
+	zest_device device = (zest_device)user_data;
+	return zest__vk_allocate_aligned(device->allocator, device->platform_memory_info, size, alignment);
 }
 
-void *zest__vk_context_reallocate_callback(void *pUserData, void *pOriginal, size_t size, size_t alignment, VkSystemAllocationScope allocationScope) {
-    zest_context context = (zest_context)pUserData;
-    zest_platform_memory_info_t *pHeader = ((zest_platform_memory_info_t *)pOriginal) - 1;
-    void *pNewAllocation = ZEST__REALLOCATE(context->allocator, pHeader, size + sizeof(zest_platform_memory_info_t));
-    *(zest_platform_memory_info_t *)pNewAllocation = context->platform_memory_info;
-    return (void *)((zest_platform_memory_info_t *)pNewAllocation + 1);
+void *zest__vk_device_reallocate_callback(void *user_data, void *original, size_t size, size_t alignment, VkSystemAllocationScope allocation_scope) {
+	(void)allocation_scope;
+	zest_device device = (zest_device)user_data;
+	return zest__vk_reallocate_aligned(device->allocator, device->platform_memory_info, original, size, alignment);
 }
 
-void zest__vk_context_free_callback(void *pUserData, void *memory) {
-    if (!memory) return;
-    zest_context context = (zest_context)pUserData;
-    zest_platform_memory_info_t *original_allocation = (zest_platform_memory_info_t *)memory - 1;
-    ZEST__FREE(context->allocator, original_allocation);
+void zest__vk_device_free_callback(void *user_data, void *memory) {
+	zest_device device = (zest_device)user_data;
+	zest__vk_free_aligned(device->allocator, memory);
+}
+
+void *zest__vk_context_allocate_callback(void *user_data, size_t size, size_t alignment, VkSystemAllocationScope allocation_scope) {
+	(void)allocation_scope;
+	zest_context context = (zest_context)user_data;
+	return zest__vk_allocate_aligned(context->allocator, context->platform_memory_info, size, alignment);
+}
+
+void *zest__vk_context_reallocate_callback(void *user_data, void *original, size_t size, size_t alignment, VkSystemAllocationScope allocation_scope) {
+	(void)allocation_scope;
+	zest_context context = (zest_context)user_data;
+	return zest__vk_reallocate_aligned(context->allocator, context->platform_memory_info, original, size, alignment);
+}
+
+void zest__vk_context_free_callback(void *user_data, void *memory) {
+	zest_context context = (zest_context)user_data;
+	zest__vk_free_aligned(context->allocator, memory);
 }
 
 // -- Internal_Frame_graph_context_functions
@@ -5488,8 +5693,11 @@ zest_bool zest__vk_begin_command_buffer(const zest_command_list command_list) {
 	VkCommandBufferBeginInfo begin_info = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
 	begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	zest_context context = command_list->context;
-    ZEST_RETURN_FALSE_ON_FAIL(context->device, vkBeginCommandBuffer(command_list->backend->command_buffer, &begin_info));
-    return ZEST_TRUE;
+	command_list->backend->profile_query_begin = 0;
+	command_list->backend->profile_query_end = 0;
+	command_list->backend->profile_query_fif = context->current_fif;
+	ZEST_RETURN_FALSE_ON_FAIL(context->device, vkBeginCommandBuffer(command_list->backend->command_buffer, &begin_info));
+	return ZEST_TRUE;
 }
 
 zest_bool zest__vk_set_next_command_buffer(zest_command_list command_list, zest_context_queue queue) {
@@ -6063,7 +6271,81 @@ void zest__vk_end_render_pass_legacy(const zest_command_list command_list) {
 // -- End Legacy render pass fallback
 
 void zest__vk_end_command_buffer(const zest_command_list command_list) {
-	vkEndCommandBuffer(command_list->backend->command_buffer);
+	zest_command_list_backend_t *list_backend = command_list->backend;
+	if (command_list->gpu_profiler && command_list->gpu_profiler->enabled && command_list->gpu_profiler->backend) {
+		zest_gpu_profiler_t *profiler = command_list->gpu_profiler;
+		zest_gpu_profiler_backend_t *profiler_backend = (zest_gpu_profiler_backend_t *)profiler->backend;
+		zest_uint fif = list_backend->profile_query_fif;
+		zest_bool can_copy_queries = (list_backend->queue_types & (zest_queue_graphics | zest_queue_compute)) != 0;
+		if (can_copy_queries) {
+			zest_uint copy_first[ZEST__VK_MAX_PENDING_QUERY_COPIES + 1];
+			zest_uint copy_count[ZEST__VK_MAX_PENDING_QUERY_COPIES + 1];
+			zest_uint total_copies = 0;
+
+			//Drain transfer-only batches from earlier waves of the same graph, which the wave semaphore already synchronises
+			zest_uint write_index = 0;
+			for (zest_uint pending_index = 0; pending_index != profiler_backend->pending_copy_count[fif]; ++pending_index) {
+				zest_vk_pending_query_copy_t pending = profiler_backend->pending_copies[fif][pending_index];
+				if (pending.frame_graph == command_list->frame_graph && pending.submission_index < command_list->submission_index) {
+					copy_first[total_copies] = pending.first_query;
+					copy_count[total_copies] = pending.query_count;
+					total_copies++;
+				} else {
+					profiler_backend->pending_copies[fif][write_index++] = pending;
+				}
+			}
+			profiler_backend->pending_copy_count[fif] = write_index;
+
+			if (list_backend->profile_query_end != list_backend->profile_query_begin) {
+				copy_first[total_copies] = list_backend->profile_query_begin;
+				copy_count[total_copies] = list_backend->profile_query_end - list_backend->profile_query_begin;
+				total_copies++;
+			}
+
+			if (total_copies > 0) {
+				zest_uint slot = command_list->queue_index;
+				ZEST_ASSERT(slot < ZEST_QUEUE_COUNT);	//The frame graph sets queue_index to the batch's slot before any pass writes a timestamp
+				zest_size slot_fif_base = ((zest_size)slot * ZEST_MAX_FIF + fif) * profiler->max_queries;
+
+				//Order these writes after this slot's prior frame in flight copies (host timeline waits don't carry a device WAW barrier)
+				VkBufferMemoryBarrier2 copy_barrier = ZEST__ZERO_INIT(VkBufferMemoryBarrier2);
+				copy_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+				copy_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+				copy_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+				copy_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+				copy_barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+				copy_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				copy_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				copy_barrier.buffer = profiler_backend->readback_buffer;
+				copy_barrier.offset = (VkDeviceSize)slot_fif_base * sizeof(zest_u64);
+				copy_barrier.size = (VkDeviceSize)profiler->max_queries * sizeof(zest_u64);
+
+				VkDependencyInfo dependency_info = ZEST__ZERO_INIT(VkDependencyInfo);
+				dependency_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+				dependency_info.bufferMemoryBarrierCount = 1;
+				dependency_info.pBufferMemoryBarriers = &copy_barrier;
+				command_list->device->backend->pfn_vkCmdPipelineBarrier2(list_backend->command_buffer, &dependency_info);
+
+				for (zest_uint copy_index = 0; copy_index != total_copies; ++copy_index) {
+					VkDeviceSize buffer_offset = (VkDeviceSize)(slot_fif_base + copy_first[copy_index]) * sizeof(zest_u64);
+					vkCmdCopyQueryPoolResults(list_backend->command_buffer, profiler_backend->query_pool[fif], copy_first[copy_index], copy_count[copy_index], profiler_backend->readback_buffer, buffer_offset, sizeof(zest_u64), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+					memset(profiler_backend->query_slots[fif] + copy_first[copy_index], (int)slot, copy_count[copy_index]);
+				}
+			}
+		} else if (list_backend->profile_query_end != list_backend->profile_query_begin) {
+			//Transfer-only pools cannot run vkCmdCopyQueryPoolResults (VUID-vkCmdCopyQueryPoolResults-commandBuffer-cmdpool)
+			if (profiler_backend->pending_copy_count[fif] < ZEST__VK_MAX_PENDING_QUERY_COPIES) {
+				zest_vk_pending_query_copy_t *pending = &profiler_backend->pending_copies[fif][profiler_backend->pending_copy_count[fif]++];
+				pending->frame_graph = command_list->frame_graph;
+				pending->submission_index = command_list->submission_index;
+				pending->first_query = list_backend->profile_query_begin;
+				pending->query_count = list_backend->profile_query_end - list_backend->profile_query_begin;
+			} else {
+				profiler_backend->fallback_full_readback[fif] = ZEST_TRUE;
+			}
+		}
+	}
+	vkEndCommandBuffer(list_backend->command_buffer);
 }
 
 void zest__vk_carry_over_semaphores(zest_frame_graph frame_graph, zest_wave_submission_t *wave_submission, zest_execution_backend backend) {

@@ -3368,6 +3368,11 @@ static void gpu_profile_compute_task(const zest_command_list command_list, void 
 	Test *test = (Test *)user_data;
 	zest_BeginGPUProfile(command_list, "Profile Region %d", test->frame_count);
 	zest_EndGPUProfile(command_list);
+	//Toggle a second region on alternating FIF cycles so later passes' query indices shift across queues
+	if (((test->frame_count / ZEST_MAX_FIF) % 2) == 1) {
+		zest_BeginGPUProfile(command_list, "Profile Extra Region");
+		zest_EndGPUProfile(command_list);
+	}
 }
 
 static zest_bool gpu_profile_has_result(zest_gpu_profile_result_t *results, zest_uint count, const char *name, zest_uint depth) {
@@ -3402,6 +3407,12 @@ static int gpu_profile_check_results(zest_context context, int recorded_frame) {
 	if (!gpu_profile_has_result(results, count, region_name, 1)) {
 		ZEST_PRINT("\tThe results read back for frame %d have no \"%s\" at depth 1, so they came from another frame", recorded_frame, region_name);
 		failed |= 4;
+	}
+	zest_bool expect_extra = ((recorded_frame / ZEST_MAX_FIF) % 2) == 1;
+	zest_bool has_extra = gpu_profile_has_result(results, count, "Profile Extra Region", 1);
+	if (has_extra != expect_extra) {
+		ZEST_PRINT("\tFrame %d %s \"Profile Extra Region\" at depth 1", recorded_frame, has_extra ? "unexpectedly had" : "missed");
+		failed |= 128;
 	}
 	for (zest_uint result_index = 0; result_index != count; ++result_index) {
 		double microseconds = results[result_index].microseconds;
