@@ -715,6 +715,10 @@ zest_bool zest__vk_create_gpu_profiler_backend(zest_context context, zest_gpu_pr
 
 	VkBufferCreateInfo buffer_info = ZEST__ZERO_INIT(VkBufferCreateInfo);
 	VkMemoryAllocateInfo alloc_info = ZEST__ZERO_INIT(VkMemoryAllocateInfo);
+	VkMemoryRequirements memory_requirements = ZEST__ZERO_INIT(VkMemoryRequirements);
+	zest_uint queue_families[ZEST_QUEUE_COUNT];
+	zest_uint queue_family_count = 0;
+	zest_uint memory_type_index = ZEST_INVALID;
 
 	zest_ForEachFrameInFlight(fif) {
 		ZEST_SET_MEMORY_CONTEXT(device, zest_memory_context_device, zest_command_query_pool);
@@ -730,8 +734,6 @@ zest_bool zest__vk_create_gpu_profiler_backend(zest_context context, zest_gpu_pr
 	buffer_info.size = (VkDeviceSize)sizeof(zest_u64) * ZEST_QUEUE_COUNT * ZEST_MAX_FIF * profiler->max_queries;
 	buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
-	zest_uint queue_families[ZEST_QUEUE_COUNT];
-	zest_uint queue_family_count = 0;
 	for (zest_uint slot_index = 0; slot_index != ZEST_QUEUE_COUNT; ++slot_index) {
 		zest_context_queue context_queue = context->queues[slot_index];
 		if (!context_queue || !(context_queue->queue_manager->type & (zest_queue_graphics | zest_queue_compute))) continue;
@@ -760,10 +762,9 @@ zest_bool zest__vk_create_gpu_profiler_backend(zest_context context, zest_gpu_pr
 		goto cleanup;
 	}
 
-	VkMemoryRequirements memory_requirements;
 	vkGetBufferMemoryRequirements(backend->logical_device, backend->readback_buffer, &memory_requirements);
 
-	zest_uint memory_type_index = zest__vk_find_memory_type(device, memory_requirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+	memory_type_index = zest__vk_find_memory_type(device, memory_requirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
 	backend->is_coherent = ZEST_TRUE;
 	if (memory_type_index == ZEST_INVALID) {
 		memory_type_index = zest__vk_find_memory_type(device, memory_requirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
