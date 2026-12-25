@@ -20411,16 +20411,17 @@ void zest__draw_instance_mesh_layer(zest_command_list command_list, zest_layer l
 	zest_device device = command_list->context->device;
 
 	zest_pipeline current_pipeline = 0;
-	zest_pipeline pipeline = 0;
+	zest_pipeline override_pipeline = 0;
 	if (ZEST_VALID_HANDLE(pipeline_template, zest_struct_type_pipeline_template)) {
-		pipeline = zest_GetPipeline(pipeline_template, command_list);
-		if (pipeline) {
-			zest_cmd_BindPipeline(command_list, pipeline);
-			current_pipeline = pipeline;
+		override_pipeline = zest_GetPipeline(pipeline_template, command_list);
+		if (override_pipeline) {
+			zest_cmd_BindPipeline(command_list, override_pipeline);
+			current_pipeline = override_pipeline;
 		}
 	}
 
     zest_bool has_instruction_view_port = ZEST_FALSE;
+    zest_bool default_viewport_bound = ZEST_FALSE;
     zest_vec_foreach(i, layer->draw_instructions[layer->fif]) {
         zest_layer_instruction_t *current = &layer->draw_instructions[layer->fif][i];
 
@@ -20431,16 +20432,17 @@ void zest__draw_instance_mesh_layer(zest_command_list command_list, zest_layer l
             zest_cmd_ViewPort(command_list, &current->viewport);
             has_instruction_view_port = ZEST_TRUE;
             continue;
-        } else if(!has_instruction_view_port) {
+        } else if (!has_instruction_view_port && !default_viewport_bound) {
 			zest_cmd_Scissor(command_list, &layer->scissor);
             zest_cmd_ViewPort(command_list, &layer->viewport);
+            default_viewport_bound = ZEST_TRUE;
         }
 
-        pipeline = !pipeline ? zest_GetPipeline(current->pipeline_template, command_list) : pipeline;
+        zest_pipeline pipeline = override_pipeline ? override_pipeline : zest_GetPipeline(current->pipeline_template, command_list);
         if (pipeline && pipeline != current_pipeline) {
 			zest_cmd_BindPipeline(command_list, pipeline);
 			current_pipeline = pipeline;
-        } else if(!pipeline) {
+        } else if (!pipeline) {
             continue;
         }
 

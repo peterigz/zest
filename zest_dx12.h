@@ -6290,6 +6290,18 @@ void zest__dx_texture_description(zest_image image, zest_uint layer_count, zest_
 	description->Flags = resource_flags;
 }
 
+//Zest defaults depth clears to 1.0/0, so providing it lets depth attachments take the hardware fast clear path
+D3D12_CLEAR_VALUE *zest__dx_depth_clear_value(const zest_image image, D3D12_RESOURCE_FLAGS resource_flags, D3D12_CLEAR_VALUE *out_clear_value) {
+	if (!(resource_flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
+		return NULL;
+	}
+	*out_clear_value = ZEST__ZERO_INIT(D3D12_CLEAR_VALUE);
+	out_clear_value->Format = zest__dx_to_dxgi_format(image->info.format);
+	out_clear_value->DepthStencil.Depth = 1.0f;
+	out_clear_value->DepthStencil.Stencil = 0;
+	return out_clear_value;
+}
+
 zest_bool zest__dx_create_image(zest_device device, zest_context context, zest_image image, zest_uint layer_count, zest_sample_count_flags num_samples, zest_image_flags flags) {
 	//Transient images are created unbound and placed in a frame graph arena instead
 	ZEST_ASSERT(ZEST__NOT_FLAGGED(flags, zest_image_flag_transient));
@@ -6344,8 +6356,10 @@ zest_bool zest__dx_create_image(zest_device device, zest_context context, zest_i
 		heap_offset = buffer->memory_offset;
 	}
 
+	D3D12_CLEAR_VALUE clear_value;
+	D3D12_CLEAR_VALUE *optimized_clear = zest__dx_depth_clear_value(image, description.Flags, &clear_value);
 	device_backend->last_result = ZEST_DX_CALL(device_backend->device10, CreatePlacedResource2, heap, heap_offset, &description, D3D12_BARRIER_LAYOUT_UNDEFINED,
-		NULL, 0, NULL, ZEST_DX_IID(ID3D12Resource), (void **)&backend->resource);
+		optimized_clear, 0, NULL, ZEST_DX_IID(ID3D12Resource), (void **)&backend->resource);
 	if (FAILED(device_backend->last_result)) {
 		zest__dx_log_hresult(device, device_backend->last_result, __FILE__, __LINE__);
 		backend->resource = NULL;
@@ -7190,9 +7204,11 @@ zest_bool zest__dx_bind_image_arena(zest_device device, zest_image image, zest_d
 	zest_dx_image_backend_t *backend = ZEST_DX_BACKEND(image, image);
 	D3D12_RESOURCE_DESC1 description;
 	zest__dx_texture_description(image, image->info.layer_count, backend->sample_count, backend->resource_format, backend->resource_flags, &description);
+	D3D12_CLEAR_VALUE clear_value;
+	D3D12_CLEAR_VALUE *optimized_clear = zest__dx_depth_clear_value(image, backend->resource_flags, &clear_value);
 	ID3D12Resource *resource = NULL;
 	ZEST_DX_RETURN_FALSE_ON_FAIL(device, ZEST_DX_CALL(device_backend->device10, CreatePlacedResource2, ZEST_DX_BACKEND(device_memory_pool, backing)->heap, offset, &description,
-		D3D12_BARRIER_LAYOUT_UNDEFINED, NULL, 0, NULL, ZEST_DX_IID(ID3D12Resource), (void **)&resource));
+		D3D12_BARRIER_LAYOUT_UNDEFINED, optimized_clear, 0, NULL, ZEST_DX_IID(ID3D12Resource), (void **)&resource));
 	backend->resource = resource;
 	backend->layout = D3D12_BARRIER_LAYOUT_UNDEFINED;
 	return ZEST_TRUE;
@@ -9301,9 +9317,11 @@ zest_bool zest__dx_create_image_legacy(zest_device device, zest_context context,
 		heap_offset = buffer->memory_offset;
 	}
 
+	D3D12_CLEAR_VALUE clear_value;
+	D3D12_CLEAR_VALUE *optimized_clear = zest__dx_depth_clear_value(image, description.Flags, &clear_value);
 	D3D12_RESOURCE_DESC legacy_description = zest__dx_legacy_resource_description(&description);
 	device_backend->last_result = ZEST_DX_CALL(device_backend->device, CreatePlacedResource, heap, heap_offset, &legacy_description, D3D12_RESOURCE_STATE_COMMON,
-		NULL, ZEST_DX_IID(ID3D12Resource), (void **)&backend->resource);
+		optimized_clear, ZEST_DX_IID(ID3D12Resource), (void **)&backend->resource);
 	if (FAILED(device_backend->last_result)) {
 		zest__dx_log_hresult(device, device_backend->last_result, __FILE__, __LINE__);
 		backend->resource = NULL;
@@ -9338,9 +9356,11 @@ zest_bool zest__dx_bind_image_arena_legacy(zest_device device, zest_image image,
 	D3D12_RESOURCE_DESC1 description;
 	zest__dx_texture_description(image, image->info.layer_count, backend->sample_count, backend->resource_format, backend->resource_flags, &description);
 	D3D12_RESOURCE_DESC legacy_description = zest__dx_legacy_resource_description(&description);
+	D3D12_CLEAR_VALUE clear_value;
+	D3D12_CLEAR_VALUE *optimized_clear = zest__dx_depth_clear_value(image, backend->resource_flags, &clear_value);
 	ID3D12Resource *resource = NULL;
 	ZEST_DX_RETURN_FALSE_ON_FAIL(device, ZEST_DX_CALL(device_backend->device, CreatePlacedResource, ZEST_DX_BACKEND(device_memory_pool, backing)->heap, offset, &legacy_description,
-		D3D12_RESOURCE_STATE_COMMON, NULL, ZEST_DX_IID(ID3D12Resource), (void **)&resource));
+		D3D12_RESOURCE_STATE_COMMON, optimized_clear, ZEST_DX_IID(ID3D12Resource), (void **)&resource));
 	backend->resource = resource;
 	backend->legacy_state = D3D12_RESOURCE_STATE_COMMON;
 	backend->needs_discard = (backend->resource_flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0 ? ZEST_TRUE : ZEST_FALSE;
